@@ -650,7 +650,12 @@ class OnePasswordAdapter:
         self._require(self._same(now_primary, verified_new_password), item_id, "primary password")
         if previous and not self._same(previous, verified_new_password):
             self._require(self._same(self._custom_value(readback, PREVIOUS_FIELD_LABEL), previous), item_id, "previous")
-        # Step 2: only now remove the staged copy.
+        # Step 2: re-check CAS on readback so cleanup never deletes a concurrent writer's staged password.
+        readback_staged = self._custom_value(readback, STAGED_FIELD_LABEL)
+        if readback_staged and not self._same(readback_staged, verified_new_password):
+            raise OnePasswordError(
+                f"item {item_id}: staged password changed concurrently during promotion; leaving staged field intact"
+            )
         self._remove_custom(readback, STAGED_FIELD_LABEL)
         self._remove_custom(readback, STAGED_AT_FIELD_LABEL)
         self.put_item(readback)
@@ -690,16 +695,23 @@ class OnePasswordAdapter:
         if existing and not self._same(existing, otpauth_uri):
             raise OnePasswordError(f"item {item_id} already holds a different staged TOTP key")
         self._set_custom(item, label=STAGED_TOTP_FIELD_LABEL, value=otpauth_uri, field_type="Concealed")
+        expected_codes = "\n".join(recovery_codes) if recovery_codes else ""
         if recovery_codes:
             self._set_custom(
                 item,
                 label=RECOVERY_CODES_FIELD_LABEL,
-                value="\n".join(recovery_codes),
+                value=expected_codes,
                 field_type="Concealed",
             )
         self.put_item(item)
         readback = self.get_item(item_id, vault_id)
         self._require(self._same(self._custom_value(readback, STAGED_TOTP_FIELD_LABEL), otpauth_uri), item_id, "totp")
+        if recovery_codes:
+            self._require(
+                self._same(self._custom_value(readback, RECOVERY_CODES_FIELD_LABEL), expected_codes),
+                item_id,
+                "totp recovery codes",
+            )
 
     def promote_staged_totp(self, item_id: str, vault_id: str, otpauth_uri: str) -> None:
         """The site challenged for a code and accepted ours: promote the key to a real TOTP field."""
@@ -730,9 +742,16 @@ class OnePasswordAdapter:
             str(getattr(f, "value", "") or "").upper() for f in self._fields(readback) if _field_type_name(f) == "TOTP"
         ]
         self._require(bool(secret) and any(secret in val for val in stored), item_id, "one-time password")
-        # Step 2: remove staged key.
+        # Step 2: re-check CAS on readback so cleanup never deletes a concurrent writer's staged TOTP key.
+        readback_staged_totp = self._custom_value(readback, STAGED_TOTP_FIELD_LABEL)
+        if readback_staged_totp and not self._same(readback_staged_totp, otpauth_uri):
+            raise OnePasswordError(
+                f"item {item_id}: staged TOTP key changed concurrently during promotion; leaving staged field intact"
+            )
         self._remove_custom(readback, STAGED_TOTP_FIELD_LABEL)
         self.put_item(readback)
+        final = self.get_item(item_id, vault_id)
+        self._require(not self._custom_value(final, STAGED_TOTP_FIELD_LABEL), item_id, "staged TOTP removal")
 
 
 __all__ = [

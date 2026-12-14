@@ -28,6 +28,7 @@
           <a href="#architecture">Architecture</a>
           <a href="#tui">Go TUI</a>
           <a href="#selftest">18-scenario proof</a>
+          <a href="#benchmark">Field trial</a>
           <a href="#install">Install</a>
           <a class="nav-repo" href="https://github.com/seankoji-com/rotato">GitHub</a>
         </nav>
@@ -673,7 +674,127 @@
         </div>
       </section>
 
-      <section class="band band-white" id="install">
+      <section class="band band-white" id="benchmark">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Real-world headless baseline (222 accounts, v0.1.0)</h2>
+            <p>
+              Honest throughput and outcome data from our first supervised headless trial across a
+              739-login 1Password vault (531 eligible targets, 222 settled). Safety invariants held
+              100% (0 lockouts, 0 lost passwords), while exposing the exact friction points that
+              shaped subsequent engine upgrades: automatic headed-Chrome fallback on headless WAF
+              and HTTP/2 walls, post-fill submit-button refresh with <code>blur</code> events,
+              hidden &ldquo;Use password instead&rdquo; toggles, custom DOM label extraction, and
+              opt-in <code>--allow-domain</code> companion portals.
+            </p>
+          </div>
+
+          <dl class="bench-summary">
+            <div class="bench-stat">
+              <dt>Vault scan speed</dt>
+              <dd>~12s for 739 logins</dd>
+              <span class="bench-sub">7 vaults in RAM via batched IPC</span>
+            </div>
+            <div class="bench-stat">
+              <dt>Headless pace</dt>
+              <dd>~13.5–16.6s / site</dd>
+              <span class="bench-sub">106 sites in 23m 53s; 25 in 6m 55s</span>
+            </div>
+            <div class="bench-stat bench-stat-safe">
+              <dt>Lockouts / lost passwords</dt>
+              <dd>0 of 222</dd>
+              <span class="bench-sub">0 NEEDS_HUMAN_RECOVERY</span>
+            </div>
+            <div class="bench-stat">
+              <dt>Auto-resolved share</dt>
+              <dd>16.7% (37 / 222)</dd>
+              <span class="bench-sub">2 rotated + 35 dead archived</span>
+            </div>
+          </dl>
+
+          <div class="bench-bar-wrap" aria-label="Proportional outcome breakdown across 222 settled accounts">
+            <div class="bench-bar">
+              <span class="seg-resolved" style="width: 16.7%" title="Auto-resolved (rotated + safely archived dead): 16.7%"></span>
+              <span class="seg-nochange" style="width: 23.9%" title="FAILED_NO_CHANGE (manual): 23.9%"></span>
+              <span class="seg-captcha" style="width: 22.1%" title="SKIPPED_CAPTCHA / WAF: 22.1%"></span>
+              <span class="seg-scope" style="width: 11.7%" title="SKIPPED_OFF_DOMAIN: 11.7%"></span>
+              <span class="seg-other" style="width: 25.6%" title="Other safe skips & transient retries: 25.6%"></span>
+            </div>
+            <div class="bench-legend">
+              <span><i class="swatch seg-resolved"></i>Auto-resolved 16.7%</span>
+              <span><i class="swatch seg-nochange"></i>No-change / passwordless 23.9%</span>
+              <span><i class="swatch seg-captcha"></i>CAPTCHA / 403 22.1%</span>
+              <span><i class="swatch seg-scope"></i>Off-domain redirect 11.7%</span>
+              <span><i class="swatch seg-other"></i>Other skips &amp; retries 25.6%</span>
+            </div>
+          </div>
+
+          <div class="scenario-table-wrap">
+            <table class="scenario-table">
+              <thead>
+                <tr>
+                  <th>Outcome bucket (222 settled headless)</th>
+                  <th>Count</th>
+                  <th>Share</th>
+                  <th>Observed behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="scenario-name">COMPLETED_PASSWORD_ROTATED</td>
+                  <td>2</td>
+                  <td>0.9%</td>
+                  <td>Changed, proven in a clean Chromium context, and promoted in 1Password.</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">Reversibly archived dead / stale</td>
+                  <td>35</td>
+                  <td>15.8%</td>
+                  <td>29 rejected logins + 6 DNS-dead (<code>ERR_NAME_NOT_RESOLVED</code>); recoverable in 1Password Archive.</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">FAILED_NO_CHANGE</td>
+                  <td>53</td>
+                  <td>23.9%</td>
+                  <td>Persistent login forms (27) and passwordless / email-OTP flows after email submit (17).</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">SKIPPED_CAPTCHA</td>
+                  <td>49</td>
+                  <td>22.1%</td>
+                  <td>Headless bot walls and HTTP 403 challenges; run <code>--headed</code> to cut skips.</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">SKIPPED_OFF_DOMAIN</td>
+                  <td>26</td>
+                  <td>11.7%</td>
+                  <td>Rebranded, companion, or third-party SSO redirects blocked by eTLD+1 pinning.</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">SKIPPED_UNREACHABLE (non-DNS)</td>
+                  <td>13</td>
+                  <td>5.9%</td>
+                  <td>10 WAF HTTP/2 drops + 3 network errors (kept unarchived; 6 DNS-dead are in the archived row above).</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">SKIPPED_LOGIN_NOT_FOUND / UNSUPPORTED / MFA</td>
+                  <td>40</td>
+                  <td>18.0%</td>
+                  <td>18 no login form, 14 SSO/unsupported auth, 8 existing second-factor challenge.</td>
+                </tr>
+                <tr>
+                  <td class="scenario-name">FAILED_TRANSIENT / SKIPPED_LOCKED_OUT</td>
+                  <td>4</td>
+                  <td>1.8%</td>
+                  <td>3 retryable (incl. clean pause on 1Password ~24m auto-lock) + 1 pre-existing lockout.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="install">
         <div class="wrap">
           <div class="section-head">
             <h2>Install and run your first safe check</h2>

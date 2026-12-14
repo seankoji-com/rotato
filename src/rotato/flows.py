@@ -25,6 +25,7 @@ from rotato.browser import (
 from rotato.classify import (
     EMAIL_OPTION_RE,
     LOGIN_TEXT_RE,
+    PASSWORDLESS_HINT_RE,
     ChangeForm,
     LoginForm,
     consent_dismiss_candidate,
@@ -32,6 +33,7 @@ from rotato.classify import (
     find_change_result,
     find_login_form,
     find_login_rejection,
+    find_password_option,
     is_phone_only,
     login_entry_candidates,
     mfa_offer_signals,
@@ -44,15 +46,32 @@ from rotato.redaction import SecretBox
 from rotato.scope import evaluate_url_scope
 from rotato.totp import TotpConfig, generate_totp, normalize_base32_secret, parse_otpauth_uri
 
-LOGIN_PATHS = ("/login", "/signin", "/account/login", "/users/sign_in", "/my-account")
+LOGIN_PATHS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/log-in",
+    "/account/login",
+    "/accounts/login",
+    "/auth/login",
+    "/users/sign_in",
+    "/my-account",
+)
 SECURITY_PATHS = (
     "/account/security",
     "/account/password",
     "/settings/security",
     "/settings/password",
+    "/settings/account",
     "/account/change-password",
+    "/password/change",
     "/my-account/edit-account/",
     "/account/settings",
+    "/account/profile",
+    "/profile/security",
+    "/user/settings",
+    "/settings",
+    "/account",
     "/profile",
 )
 SETTINGS_PAGE_RE = re.compile(r"security|password|account|settings|profile|two-?factor|2fa", re.I)
@@ -187,7 +206,10 @@ class SiteFlows:
         except NavigationBlocked as exc:
             return LoginResult(LoginOutcome.OFF_DOMAIN, self.box.scrub_text(str(exc))[:160])
         except SiteUnreachable as exc:
-            return LoginResult(LoginOutcome.UNREACHABLE, str(exc)[:80])
+            detail = str(exc)[:80]
+            if "ERR_HTTP2_PROTOCOL_ERROR" in detail:
+                return LoginResult(LoginOutcome.CAPTCHA, "waf_http2_blocked")
+            return LoginResult(LoginOutcome.UNREACHABLE, detail)
         parts = urlsplit(url)
         self._loaded_origin = f"{parts.scheme}://{parts.netloc}"
         return int(status or 0)
@@ -280,10 +302,17 @@ class SiteFlows:
 
     def _candidate_urls(self) -> list[str]:
         urls: list[str] = []
-        for url in (self.target.primary_url, *self.target.urls):
-            if url and url not in urls and evaluate_url_scope(url, self.policy.extra_denied_domains).allowed:
-                urls.append(url)
-        urls = urls[:3]
+        for raw in (self.target.primary_url, *self.target.urls):
+            if not raw or not evaluate_url_scope(raw, self.policy.extra_denied_domains).allowed:
+                continue
+            # Prefer HTTPS first for legacy http:// vault entries; fill_secret refuses plaintext HTTP.
+            if raw.lower().startswith("http://"):
+                upgraded = "https://" + raw[7:]
+                if upgraded not in urls:
+                    urls.append(upgraded)
+            if raw not in urls:
+                urls.append(raw)
+        urls = urls[:4]
         # Old deep links and login sub-domains die long before the site's front page does.
         host = self.target.primary_host or self.target.registrable_domain
         domain = self.target.registrable_domain
@@ -425,7 +454,13 @@ class SiteFlows:
 
         if form.identifier_first:
             assert form.identifier is not None
-            self._submit(phase, form.submit, form.identifier, "submit_identifier", before_url=snapshot.url)
+            id_submit = form.submit
+            if id_submit is None:
+                after_id = self.session.snapshot(self.box)
+                refreshed_id = find_login_form(after_id)
+                if refreshed_id is not None and refreshed_id.submit is not None:
+                    id_submit = refreshed_id.submit
+            self._submit(phase, id_submit, form.identifier, "submit_identifier", before_url=snapshot.url)
             step = self._await_password_step(phase, before_lines, before_notices)
             if isinstance(step, LoginResult):
                 return step
@@ -463,13 +498,19 @@ class SiteFlows:
         if auto_submitted:
             self.record(phase.value, "submit_login", "ok", "auto_submitted_on_input", form.password.ref)
         else:
-            self._submit(phase, form.submit, form.password, "submit_login", before_url=before_url)
+            refreshed = find_login_form(after_fill)
+            submit_btn = refreshed.submit if (refreshed is not None and refreshed.submit is not None) else form.submit
+            pw_field = (
+                refreshed.password if (refreshed is not None and refreshed.password is not None) else form.password
+            )
+            self._submit(phase, submit_btn, pw_field, "submit_login", before_url=before_url)
         return self._await_login_result(phase, before_url, before_lines, before_notices, before_has_logout, totp)
 
     def _await_password_step(
         self, phase: Phase, before_lines: tuple[str, ...], before_notices: tuple[str, ...]
     ) -> None | LoginResult:
         deadline = time.monotonic() + 10
+        password_toggle_tried = False
         while True:
             snapshot = self._look(2500)
             gated = self._gate(snapshot)
@@ -485,8 +526,18 @@ class SiteFlows:
                 return LoginResult(LoginOutcome.LOCKOUT, "identifier_step:lockout")
             if rejection:
                 return LoginResult(LoginOutcome.REJECTED, f"identifier_step:{rejection}")
+            if not password_toggle_tried:
+                pw_toggle = find_password_option(snapshot)
+                if pw_toggle is not None:
+                    password_toggle_tried = True
+                    if self._click(phase, pw_toggle, "use_password_instead"):
+                        deadline = max(deadline, time.monotonic() + 8)
+                        continue
             if snapshot.detected_mfa_challenge:
                 return LoginResult(LoginOutcome.MFA, f"passwordless_or_code_login:{snapshot.detected_mfa_challenge}")
+            fresh_blob = "\n".join(new_lines(before_lines, snapshot.text_lines))
+            if PASSWORDLESS_HINT_RE.search(fresh_blob):
+                return LoginResult(LoginOutcome.MFA, "passwordless_or_email_link_login")
             if time.monotonic() > deadline:
                 return LoginResult(LoginOutcome.UNKNOWN, "no_password_step_after_identifier")
             self.session.wait(600)
@@ -702,7 +753,17 @@ class SiteFlows:
             if typed != expected:
                 # Refused or shortened: do not submit. Reconciliation will show the old password still works.
                 return ChangeResult(True, False, reason="new_password_not_accepted_by_field", probe_url=probe_url)
-        self._submit(phase, form.submit, form.confirm or form.new, "submit_change_password")
+        after_change = self.session.snapshot(self.box)
+        refreshed_change = find_change_form(after_change)
+        change_submit = (
+            refreshed_change.submit
+            if (refreshed_change is not None and refreshed_change.submit is not None)
+            else form.submit
+        )
+        submit_field = form.confirm or form.new
+        if refreshed_change is not None and (refreshed_change.confirm or refreshed_change.new) is not None:
+            submit_field = refreshed_change.confirm or refreshed_change.new
+        self._submit(phase, change_submit, submit_field, "submit_change_password")
         return self._watch_change_result(snapshot, probe_url)
 
     def _assisted_change(self, prepare_new_password: Callable[[int], None], snapshot: PageSnapshot) -> ChangeResult:

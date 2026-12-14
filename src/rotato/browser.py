@@ -249,7 +249,25 @@ DOM_SNAPSHOT_JS = r"""
     }
     const wrap = el.closest('label');
     if (wrap && wrap.innerText) return wrap.innerText;
-    return el.getAttribute('title') || '';
+    const titleAttr = el.getAttribute('title') || '';
+    if (titleAttr) return titleAttr;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+      const prev = el.previousElementSibling;
+      if (prev && !prev.matches('input, button, select, textarea')) {
+        const pt = (prev.innerText || prev.textContent || '').replace(/\s+/g, ' ').trim();
+        if (pt && pt.length <= 60) return pt;
+      }
+      const parent = el.parentElement;
+      if (parent) {
+        const lbl = parent.querySelector('[class*="label" i], legend, dt');
+        if (lbl && lbl !== el && !lbl.contains(el)) {
+          const lt = (lbl.innerText || lbl.textContent || '').replace(/\s+/g, ' ').trim();
+          if (lt && lt.length <= 60) return lt;
+        }
+      }
+    }
+    return '';
   };
   const textOf = (el, tag, type) => {
     if (tag === 'input') return (type === 'submit' || type === 'button' || type === 'reset') ? (el.value || '') : '';
@@ -454,12 +472,13 @@ class PlaywrightSession:
 
     # -- scope -----------------------------------------------------------------
 
-    def _decide(self, url: str) -> ScopeDecision:
+    def _decide(self, url: str, *, require_https: bool = False) -> ScopeDecision:
         return is_navigation_allowed(
             url,
             pinned_domain=self._pinned_domain,
             extra_denied_domains=self._extra_denied,
             extra_allowed_domains=self._extra_allowed,
+            require_https=require_https,
         )
 
     def _route_guard(self, route: Any) -> None:
@@ -876,21 +895,28 @@ class PlaywrightSession:
         """Type a secret into an element the harness judges safe for it; return the resulting length."""
         if self._check_committed_url() is not None:
             raise SecretFillRefused("page_outside_account_domains")
+        page_url = str(getattr(self._page, "url", "") or "")
+        page_decision = self._decide(page_url, require_https=True)
+        if not page_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_page:{page_decision.reason}")
         frame_url = self._frame_url_for(ref)
-        if not frame_url.startswith("http") or not self._decide(frame_url).allowed:
-            raise SecretFillRefused("frame_outside_account_domains")
+        frame_decision = self._decide(frame_url, require_https=True)
+        if not frame_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_frame:{frame_decision.reason}")
         locator = self._locator(ref)
         try:
             meta = locator.evaluate(
                 "el => ({tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || 'text').toLowerCase(), "
-                "formAction: (el.form && el.form.getAttribute('action')) ? el.form.action : ''})",
+                "formAction: el.form ? (el.form.action || '') : ''})",
                 timeout=3_000,
             )
         except Exception as exc:  # noqa: BLE001
             raise ActionFailed(f"element_gone:{type(exc).__name__}") from None
-        form_action = str(meta.get("formAction", "") or "")
-        if form_action.startswith(("http://", "https://")) and not self._decide(form_action).allowed:
-            raise SecretFillRefused("form_action_outside_account_domains")
+        form_action = str(meta.get("formAction", "") or "").strip()
+        if form_action:
+            action_decision = self._decide(form_action, require_https=True)
+            if not action_decision.allowed:
+                raise SecretFillRefused(f"insecure_or_disallowed_form_action:{action_decision.reason}")
         tag, typ = str(meta.get("tag", "")), str(meta.get("type", ""))
         if tag != "input":
             raise SecretFillRefused(f"not_an_input:{tag}")
@@ -903,7 +929,12 @@ class PlaywrightSession:
         value = secret_box.get(handle)
         try:
             locator.fill(value, timeout=5_000)
-            return int(locator.evaluate("el => el.value.length", timeout=3_000))
+            filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
+            try:
+                locator.evaluate("el => el.dispatchEvent(new Event('blur', {bubbles: true}))", timeout=1_000)
+            except Exception:  # noqa: BLE001 - best-effort validation trigger
+                pass
+            return filled_len
         except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value; never re-raise them
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
 

@@ -6,6 +6,10 @@ import ipaddress
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from publicsuffixlist import PublicSuffixList
+
+_PSL = PublicSuffixList(accept_unknown=True, only_icann=False)
+
 LOCAL_TLDS: tuple[str, ...] = (
     "local",
     "lan",
@@ -140,19 +144,42 @@ def is_ip_disallowed(host: str) -> tuple[bool, str]:
     return True, f"disallowed_raw_ip:{addr}"
 
 
+def _is_public_or_tenant_suffix(host: str) -> bool:
+    """Return True if host is itself a public, private-PSL, or shared-tenant suffix (not an owner domain)."""
+    h = _normalize_host(host)
+    if not h or "." not in h:
+        return True
+    if h in MULTI_PART_PUBLIC_SUFFIXES:
+        return True
+    return _PSL.privatesuffix(h) is None
+
+
 def extract_registrable_domain(host: str) -> str:
-    """Compute a conservative eTLD+1 for host."""
+    """Compute a conservative eTLD+1 using the offline Mozilla PSL (ICANN + Private) plus SaaS tenant suffixes."""
     h = _normalize_host(host)
     if not h or "." not in h:
         return h
     parts = [p for p in h.split(".") if p]
     if len(parts) <= 2:
         return ".".join(parts)
+
+    candidates: list[str] = []
+    psl_reg = _PSL.privatesuffix(h)
+    if psl_reg:
+        candidates.append(psl_reg)
+    else:
+        # Host is itself a bare public/private suffix (e.g. github.io, readthedocs.io): pin strictly to itself.
+        candidates.append(".".join(parts))
+
     last_two = ".".join(parts[-2:])
-    two_letter_country = len(parts[-1]) == 2 and parts[-2] in CC_SECOND_LEVEL_LABELS
-    if (last_two in MULTI_PART_PUBLIC_SUFFIXES or two_letter_country) and len(parts) >= 3:
-        return ".".join(parts[-3:])
-    return last_two
+    if last_two in MULTI_PART_PUBLIC_SUFFIXES and len(parts) >= 3:
+        candidates.append(".".join(parts[-3:]))
+    elif not candidates:
+        two_letter_country = len(parts[-1]) == 2 and parts[-2] in CC_SECOND_LEVEL_LABELS
+        candidates.append(".".join(parts[-3:]) if two_letter_country and len(parts) >= 3 else last_two)
+
+    # Pick the most specific (longest label-count) boundary so shared SaaS tenants stay isolated.
+    return max(candidates, key=lambda d: (d.count("."), len(d)))
 
 
 def _matches_domain_suffix(host: str, suffix: str) -> bool:
@@ -164,6 +191,8 @@ def _matches_domain_suffix(host: str, suffix: str) -> bool:
 def evaluate_url_scope(
     url: str,
     extra_denied_domains: tuple[str, ...] = (),
+    *,
+    require_https: bool = False,
 ) -> ScopeDecision:
     """Deterministically decide whether a URL is in scope for credential rotation."""
     if not url or not isinstance(url, str):
@@ -173,7 +202,9 @@ def evaluate_url_scope(
         parsed = urlparse(url.strip())
     except ValueError:
         return ScopeDecision(False, "malformed_url")
-    if parsed.scheme.lower() not in {"http", "https"}:
+    scheme = parsed.scheme.lower()
+    allowed_schemes = {"https"} if require_https else {"http", "https"}
+    if scheme not in allowed_schemes:
         return ScopeDecision(False, f"disallowed_scheme:{parsed.scheme or 'none'}")
 
     raw_host = parsed.hostname or ""
@@ -205,18 +236,28 @@ def is_navigation_allowed(
     pinned_domain: str,
     extra_denied_domains: tuple[str, ...] = (),
     extra_allowed_domains: tuple[str, ...] = (),
+    *,
+    require_https: bool = False,
 ) -> ScopeDecision:
     """Check both global scope rules and per-account eTLD+1 domain pinning."""
-    base = evaluate_url_scope(target_url, extra_denied_domains=extra_denied_domains)
+    base = evaluate_url_scope(target_url, extra_denied_domains=extra_denied_domains, require_https=require_https)
     if not base.allowed:
         return base
 
     pinned = _normalize_host(pinned_domain)
-    if base.registrable_domain == pinned or _matches_domain_suffix(base.host, pinned):
+    if _is_public_or_tenant_suffix(pinned):
+        if base.host == pinned:
+            return base
+    elif base.registrable_domain == pinned or _matches_domain_suffix(base.host, pinned):
         return base
 
     for allowed_extra in extra_allowed_domains:
-        if _matches_domain_suffix(base.host, allowed_extra):
+        extra_norm = _normalize_host(allowed_extra)
+        if _is_public_or_tenant_suffix(extra_norm):
+            matched = base.host == extra_norm
+        else:
+            matched = _matches_domain_suffix(base.host, extra_norm)
+        if matched:
             return ScopeDecision(
                 True,
                 f"allowed_extra_domain:{allowed_extra}",

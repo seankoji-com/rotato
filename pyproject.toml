@@ -27,6 +27,7 @@ classifiers = [
 ]
 dependencies = [
   "playwright>=1.49",
+  "publicsuffixlist>=1.1.2.20261214",
   "requests>=2.32",
 ]
 
