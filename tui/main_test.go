@@ -98,3 +98,49 @@ func TestModelRendersWithSampleData(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardTogglesAndHelpOverlay(t *testing.T) {
+	m := initialModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(appModel)
+	m.mode = modeDashboard
+	m.opSignedIn = true
+	m.opIdentity = "Connected"
+
+	// Toggle deterministic-only mode with 'l'
+	updated, _ = m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	m = updated.(appModel)
+	if !m.noLLM {
+		t.Fatalf("expected 'l' to enable deterministic-only mode")
+	}
+	if !strings.Contains(m.View().Content, "Deterministic (--no-llm)") {
+		t.Fatalf("expected header pill to show Deterministic (--no-llm)")
+	}
+
+	// Open help overlay with '?'
+	updated, _ = m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	m = updated.(appModel)
+	if !m.showHelp {
+		t.Fatalf("expected '?' to open help overlay")
+	}
+	helpContent := m.View().Content
+	for _, want := range []string{"ROTATO OPERATOR CONTROLS", "WRITE-AHEAD SAFETY INVARIANTS"} {
+		if !strings.Contains(helpContent, want) {
+			t.Errorf("expected help overlay to contain %q", want)
+		}
+	}
+
+	// Close help overlay with Esc
+	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = updated.(appModel)
+	if m.showHelp {
+		t.Fatalf("expected Esc to close help overlay")
+	}
+
+	// Trigger offline selftest with 'x'
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m = updated.(appModel)
+	if !m.busy || cmd == nil {
+		t.Fatalf("expected 'x' to start offline selftest job")
+	}
+}

@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rotato — Deterministic 1Password rotation and TOTP enrollment</title>
+    <meta
+      name="description"
+      content="Zero-lockout credential rotation and RFC 6238 TOTP enrollment for 1Password Desktop, with clean-context Chromium verification, blind LLM boundaries, and a Charm v2 Go TUI."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="#top">
+          <span class="brand-mark" aria-hidden="true">R</span>
+          <span>rotato</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#invariants">Invariants</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#tui">Go TUI</a>
+          <a href="#selftest">18-scenario proof</a>
+          <a href="#install">Install</a>
+          <a class="nav-repo" href="https://github.com/seankoji-com/rotato">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="wrap hero-grid">
+          <div>
+            <h1>Rotate reused 1Password logins without risking a lockout.</h1>
+            <p class="hero-lead">
+              Rotato updates weak or reused passwords and enrolls RFC 6238 authenticator apps in
+              Playwright Chromium using 1Password DesktopAuth IPC. Every new password is staged in
+              1Password before a keystroke lands, and promoted only after a clean, cookie-free
+              session proves it signs in.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#install">Install Rotato</a>
+              <a class="btn btn-secondary" href="#selftest">Inspect the 18 offline tests</a>
+            </div>
+            <div class="hero-quick-cmd">
+              <code>uv run rotato selftest --scripted</code>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copy="uv run rotato selftest --scripted"
+              >
+                Copy
+              </button>
+            </div>
+            <dl class="hero-facts">
+              <div>
+                <dt>Vault transport</dt>
+                <dd>1Password DesktopAuth IPC</dd>
+              </div>
+              <div>
+                <dt>Default inference cost</dt>
+                <dd>$0 (deterministic or local)</dd>
+              </div>
+              <div>
+                <dt>Offline browser proof</dt>
+                <dd>18 real Chromium scenarios</dd>
+              </div>
+            </dl>
+          </div>
+
+          <aside class="sim-panel" aria-label="Write-ahead state machine simulator">
+            <div class="sim-top">
+              <span class="sim-title">Write-ahead vault simulator</span>
+              <span class="sim-subtitle">Inspect how 1Password fields change under failure</span>
+            </div>
+            <div class="sim-tabs" role="tablist" aria-label="Rotation outcome">
+              <button class="sim-tab" type="button" role="tab" aria-selected="true" data-sim="happy">
+                Verified rotation
+              </button>
+              <button class="sim-tab" type="button" role="tab" aria-selected="false" data-sim="ignored">
+                Silent no-op
+              </button>
+              <button class="sim-tab" type="button" role="tab" aria-selected="false" data-sim="corrupt">
+                Lockout / corrupt
+              </button>
+              <button class="sim-tab" type="button" role="tab" aria-selected="false" data-sim="crash">
+                Crash recovery
+              </button>
+            </div>
+            <div class="sim-body" aria-live="polite">
+              <ol class="sim-steps" id="sim-steps"></ol>
+              <div class="sim-vault-box">
+                <div class="sim-vault-head">
+                  <span>1Password Login item state</span>
+                  <span class="state-pill" id="sim-state" data-tone="verified"></span>
+                </div>
+                <table class="vault-fields">
+                  <tbody id="sim-fields"></tbody>
+                </table>
+              </div>
+              <p class="sim-verdict" id="sim-verdict"></p>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="band band-white" id="invariants">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Five safety invariants enforced in code</h2>
+            <p>
+              Naive browser agents drop tabs, accept truncated passwords, or leak vault values into
+              prompts. Rotato treats those as hard software invariants instead of prompt advice.
+            </p>
+          </div>
+
+          <div class="invariant-list">
+            <article class="invariant-row">
+              <h3>Write-ahead staging over IPC</h3>
+              <p>
+                New passwords and TOTP setup URIs are written to <code>uplift_staged_password</code>
+                and <code>uplift_staged_totp</code> via <code>onepassword-sdk</code> DesktopAuth
+                IPC and read-back verified before Playwright types a single character. Zero
+                plaintext temp files are written to disk.
+              </p>
+            </article>
+            <article class="invariant-row">
+              <h3>Clean-context verification</h3>
+              <p>
+                After submitting a password change or TOTP enrollment, Rotato closes the active
+                browser context and opens a fresh, cookie-free Chromium session. Primary 1Password
+                fields are updated only after the new credential signs in. Weak login signals
+                require an unauthenticated control probe.
+              </p>
+            </article>
+            <article class="invariant-row">
+              <h3>Never delete a typed password</h3>
+              <p>
+                When a site rejects the new password and the original still signs in, the candidate
+                is moved to <code>uplift_unused_password</code>. If verification is inconclusive,
+                both passwords stay in place (<code>STAGED_UNVERIFIED</code>). If both fail or the
+                site reports lockout, both stay preserved, the account is marked
+                <code>NEEDS_HUMAN_RECOVERY</code>, and the batch stops.
+              </p>
+            </article>
+            <article class="invariant-row">
+              <h3>Blind opaque handles for planners</h3>
+              <p>
+                When an unfamiliar layout invokes a planner, <code>SecretBox</code> scrubs all
+                credentials, emails, and codes and verifies the payload with
+                <code>assert_no_secrets()</code> before sending. The planner emits opaque handles
+                (<code>USERNAME</code>, <code>CURRENT_PASSWORD</code>, <code>NEW_PASSWORD</code>,
+                <code>TOTP_CODE</code>), while deterministic code blocks destructive dialogs,
+                off-domain navigation, and untargeted keystrokes.
+              </p>
+            </article>
+            <article class="invariant-row">
+              <h3>Run lock, CAS checks, and budgets</h3>
+              <p>
+                An exclusive <code>.run.lock</code> prevents concurrent runs. Compare-and-swap
+                checks refuse to overwrite an existing different staged secret. Each account has a
+                hard max-3 password-submission budget, eTLD+1 domain pinning, private-network and
+                password-manager deny lists, and an independent lockout circuit breaker.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="architecture">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Deterministic core, blind optional planner</h2>
+            <p>
+              Standard sign-in forms, change-password forms, and clean-context verification run
+              without calling any language model. An optional local or subscription CLI planner only
+              navigates unfamiliar layouts using redacted page structure.
+            </p>
+          </div>
+
+          <div class="arch-frame">
+            <svg
+              class="arch-svg"
+              viewBox="0 0 960 330"
+              role="img"
+              aria-label="Rotato architecture showing the Charm v2 Go TUI, Python deterministic supervisor, 1Password DesktopAuth IPC, Playwright Chromium SecretBox injection, SQLite state ledger, and redacted planner boundary"
+            >
+              <defs>
+                <marker
+                  id="arrow"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#475b6e" />
+                </marker>
+                <marker
+                  id="arrow-teal"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d7a66" />
+                </marker>
+              </defs>
+
+              <!-- Trusted local zone -->
+              <rect
+                x="14"
+                y="14"
+                width="626"
+                height="302"
+                rx="10"
+                fill="#f6f8fa"
+                stroke="#94a7b9"
+                stroke-width="1.5"
+              />
+              <text x="30" y="38" font-family="Space Grotesk, sans-serif" font-size="13" font-weight="700" fill="#102030">
+                Trusted local boundary (secrets stay in RAM only)
+              </text>
+
+              <!-- TUI -->
+              <rect x="34" y="60" width="170" height="68" rx="6" fill="#ffffff" stroke="#102030" stroke-width="1.5" />
+              <text x="48" y="88" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700" fill="#102030">
+                rotato-tui (Go)
+              </text>
+              <text x="48" y="109" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#475b6e">
+                Charm v2 operator UI
+              </text>
+
+              <!-- Supervisor -->
+              <rect x="242" y="60" width="186" height="68" rx="6" fill="#102030" />
+              <text x="256" y="88" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700" fill="#ffffff">
+                UpliftHarness (Python)
+              </text>
+              <text x="256" y="109" font-family="IBM Plex Sans, sans-serif" font-size="12" fill="#b7c8d8">
+                Deterministic state machine
+              </text>
+
+              <!-- 1Password -->
+              <rect x="34" y="168" width="170" height="122" rx="6" fill="#e6f5f1" stroke="#0d7a66" stroke-width="1.5" />
+              <text x="48" y="196" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700" fill="#0d7a66">
+                1Password Desktop
+              </text>
+              <text x="48" y="218" font-family="IBM Plex Mono, monospace" font-size="11" fill="#102030">
+                DesktopAuth IPC
+              </text>
+              <text x="48" y="240" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                stage -> read-back
+              </text>
+              <text x="48" y="258" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                promote -> archive old
+              </text>
+              <text x="48" y="276" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                zero plaintext files
+              </text>
+
+              <!-- Playwright -->
+              <rect x="242" y="168" width="186" height="122" rx="6" fill="#ffffff" stroke="#102030" stroke-width="1.5" />
+              <text x="256" y="196" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700" fill="#102030">
+                Playwright Chromium
+              </text>
+              <text x="256" y="218" font-family="IBM Plex Mono, monospace" font-size="11" fill="#0d7a66">
+                SecretBox handle fill
+              </text>
+              <text x="256" y="240" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                eTLD+1 domain pinning
+              </text>
+              <text x="256" y="258" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                maxlength + budget guard
+              </text>
+              <text x="256" y="276" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                clean-context verification
+              </text>
+
+              <!-- State store -->
+              <rect x="456" y="60" width="172" height="128" rx="6" fill="#ffffff" stroke="#94a7b9" stroke-width="1.5" />
+              <text x="468" y="84" font-family="Space Grotesk, sans-serif" font-size="13.5" font-weight="700" fill="#102030">
+                Private state dir
+              </text>
+              <text x="468" y="103" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#475b6e">
+                0700 / 0600 perms
+              </text>
+              <text x="468" y="126" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#102030">
+                manifest.json
+              </text>
+              <text x="468" y="146" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#102030">
+                state.sqlite3
+              </text>
+              <text x="468" y="166" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#102030">
+                audit.jsonl + .run.lock
+              </text>
+
+              <!-- Blind planner zone -->
+              <rect
+                x="672"
+                y="14"
+                width="274"
+                height="302"
+                rx="10"
+                fill="#fdf5e7"
+                stroke="#b47218"
+                stroke-width="1.5"
+                stroke-dasharray="6 4"
+              />
+              <text x="690" y="38" font-family="Space Grotesk, sans-serif" font-size="13" font-weight="700" fill="#b47218">
+                Blind planner boundary
+              </text>
+              <text x="690" y="58" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#475b6e">
+                Zero passwords, emails, or OTP keys
+              </text>
+
+              <rect x="690" y="84" width="238" height="206" rx="6" fill="#ffffff" stroke="#b47218" stroke-width="1.5" />
+              <text x="706" y="112" font-family="Space Grotesk, sans-serif" font-size="14" font-weight="700" fill="#102030">
+                Optional Planner
+              </text>
+              <text x="706" y="136" font-family="IBM Plex Mono, monospace" font-size="11" fill="#475b6e">
+                --no-llm (skip entirely)
+              </text>
+              <text x="706" y="158" font-family="IBM Plex Mono, monospace" font-size="11" fill="#475b6e">
+                Ollama / vLLM / llama.cpp
+              </text>
+              <text x="706" y="180" font-family="IBM Plex Mono, monospace" font-size="11" fill="#475b6e">
+                --planner-preset claude
+              </text>
+              <text x="706" y="202" font-family="IBM Plex Mono, monospace" font-size="11" fill="#475b6e">
+                --planner-preset codex
+              </text>
+              <text x="706" y="224" font-family="IBM Plex Mono, monospace" font-size="11" fill="#475b6e">
+                --planner-preset gemini
+              </text>
+              <text x="706" y="256" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="#102030">
+                Returns 1 validated JSON action:
+              </text>
+              <text x="706" y="274" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#b47218">
+                {"action":"fill_secret","ref":"e4"}
+              </text>
+
+              <!-- Arrows -->
+              <line x1="204" y1="94" x2="238" y2="94" stroke="#475b6e" stroke-width="1.6" marker-end="url(#arrow)" />
+              <line x1="204" y1="229" x2="238" y2="229" stroke="#0d7a66" stroke-width="1.6" marker-end="url(#arrow-teal)" />
+              <line x1="335" y1="128" x2="335" y2="164" stroke="#475b6e" stroke-width="1.6" marker-end="url(#arrow)" />
+              <line x1="428" y1="94" x2="452" y2="94" stroke="#475b6e" stroke-width="1.6" marker-end="url(#arrow)" />
+              <line
+                x1="428"
+                y1="236"
+                x2="686"
+                y2="236"
+                stroke="#b47218"
+                stroke-width="1.6"
+                stroke-dasharray="4 3"
+                marker-end="url(#arrow)"
+              />
+              <text x="462" y="226" font-family="IBM Plex Sans, sans-serif" font-size="11" fill="#b47218">
+                Redacted DOM -> handle JSON
+              </text>
+            </svg>
+          </div>
+
+          <div class="planner-columns">
+            <div class="planner-block">
+              <h3>Deterministic only</h3>
+              <p>
+                Handle standard login, change-password, and clean-context verification with zero
+                model calls.
+              </p>
+              <pre>rotato run --item-id &lt;ID&gt; --no-llm --headed</pre>
+            </div>
+            <div class="planner-block">
+              <h3>Local OpenAI-compatible</h3>
+              <p>
+                Point at Ollama, vLLM, llama.cpp, or LM Studio with refusal fallback chains and
+                built-in paid-API guards.
+              </p>
+              <pre>rotato run --model qwen2.5:14b \
+  --fallback-model llama3.3:latest</pre>
+            </div>
+            <div class="planner-block">
+              <h3>Subscription CLI presets</h3>
+              <p>
+                Reuse an existing Claude, Codex, or Gemini CLI subscription over redacted stdin with
+                <code>shell=False</code>.
+              </p>
+              <pre>rotato run --planner-preset claude --headed</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band-white" id="tui">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Supervised operator dashboard in Go</h2>
+            <p>
+              <code>rotato-tui</code> wraps the Python engine in a Charm v2 (Bubble Tea v2 +
+              Lip Gloss v2) terminal interface. Pick 1Password vaults, spot reused passwords, probe
+              sites without credentials, run the offline self-test, and watch the redacted audit
+              feed live.
+            </p>
+          </div>
+
+          <div class="tui-shell" role="img" aria-label="Preview of the rotato-tui terminal dashboard">
+            <div class="tui-chrome">
+              <span>rotato-tui</span>
+              <span>1Password DesktopAuth IPC</span>
+            </div>
+            <div class="tui-header-bar">
+              <span class="tui-brand">ROTATO</span>
+              <span class="tui-pill tui-pill-ok">1Password: Connected</span>
+              <span class="tui-pill tui-pill-info">Vault: Personal</span>
+              <span class="tui-pill tui-pill-ok">Deterministic (--no-llm)</span>
+              <span class="tui-pill tui-pill-warn">Headed / TOTP: On</span>
+            </div>
+            <div class="tui-kpis">
+              <div class="tui-kpi">
+                <span class="tui-kpi-label">Eligible targets</span>
+                <span class="tui-kpi-val">24</span>
+              </div>
+              <div class="tui-kpi">
+                <span class="tui-kpi-label">Completed</span>
+                <span class="tui-kpi-val" style="color: var(--term-green)">11</span>
+              </div>
+              <div class="tui-kpi">
+                <span class="tui-kpi-label">Skipped</span>
+                <span class="tui-kpi-val" style="color: var(--term-muted)">4</span>
+              </div>
+              <div class="tui-kpi">
+                <span class="tui-kpi-label">Needs attention</span>
+                <span class="tui-kpi-val" style="color: var(--term-amber)">0</span>
+              </div>
+            </div>
+            <div class="tui-panes">
+              <div class="tui-pane tui-pane-hot">
+                <div class="tui-pane-title">ACCOUNTS</div>
+                <table class="tui-table">
+                  <thead>
+                    <tr>
+                      <th>STATUS</th>
+                      <th>REUSE</th>
+                      <th>DOMAIN</th>
+                      <th>TITLE</th>
+                      <th>VAULT</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="tui-row-selected">
+                      <td style="color: var(--term-green)">TOTP+PW</td>
+                      <td style="color: var(--term-red)">4x</td>
+                      <td>shop.example.com</td>
+                      <td>Example Shop</td>
+                      <td>Personal</td>
+                    </tr>
+                    <tr>
+                      <td style="color: var(--term-green)">ROTATED</td>
+                      <td style="color: var(--term-red)">3x</td>
+                      <td>forum.example.org</td>
+                      <td>Community Forum</td>
+                      <td>Personal</td>
+                    </tr>
+                    <tr>
+                      <td>PENDING</td>
+                      <td style="color: var(--term-red)">3x</td>
+                      <td>books.example.net</td>
+                      <td>Bookstore</td>
+                      <td>Personal</td>
+                    </tr>
+                    <tr>
+                      <td style="color: var(--term-muted)">CAPTCHA</td>
+                      <td>2x</td>
+                      <td>tickets.example.io</td>
+                      <td>Event Tickets</td>
+                      <td>Personal</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="tui-pane">
+                <div class="tui-pane-title">INSPECTOR</div>
+                <dl class="tui-kv">
+                  <dt>Domain</dt>
+                  <dd>shop.example.com</dd>
+                  <dt>Status</dt>
+                  <dd style="color: var(--term-green)">TOTP+PW</dd>
+                  <dt>Flags</dt>
+                  <dd style="color: var(--term-green)">TOTP_ENROLLED</dd>
+                  <dt>Reason</dt>
+                  <dd>new_password_proven_and_promoted</dd>
+                </dl>
+                <div class="tui-pane-title">REDACTED AUDIT FEED</div>
+                <div class="tui-audit-line">
+                  <span style="color: var(--term-muted)">00:24:11</span>
+                  <span style="color: var(--term-cyan)">STAGE</span>
+                  <span style="color: var(--term-green)">stage_pw:ok</span>
+                  <span>readback_verified</span>
+                </div>
+                <div class="tui-audit-line">
+                  <span style="color: var(--term-muted)">00:24:19</span>
+                  <span style="color: var(--term-cyan)">VERIFY_LOGIN</span>
+                  <span style="color: var(--term-green)">phase_done:ok</span>
+                  <span>clean_context_proven</span>
+                </div>
+                <div class="tui-audit-line">
+                  <span style="color: var(--term-muted)">00:24:22</span>
+                  <span style="color: var(--term-cyan)">PROMOTE</span>
+                  <span style="color: var(--term-green)">promote_pw:ok</span>
+                  <span>previous_archived</span>
+                </div>
+              </div>
+            </div>
+            <div class="tui-footer">
+              <span><span class="tui-key">v</span> vaults</span>
+              <span><span class="tui-key">d</span> discover</span>
+              <span><span class="tui-key">p</span> probe</span>
+              <span><span class="tui-key">t</span> dry-run</span>
+              <span><span class="tui-key">r</span> pilot 1</span>
+              <span><span class="tui-key">b</span> batch</span>
+              <span><span class="tui-key">x</span> selftest</span>
+              <span><span class="tui-key">g</span> report</span>
+              <span><span class="tui-key">l</span> no-llm</span>
+              <span><span class="tui-key">m</span> headed</span>
+              <span><span class="tui-key">o</span> totp</span>
+              <span><span class="tui-key">?</span> help</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band" id="selftest">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>18-scenario offline Chromium self-test</h2>
+            <p>
+              Before touching any live account, run <code>rotato selftest --scripted</code>. It
+              drives real Playwright Chromium against 18 built-in local fake websites with zero
+              network access and zero vault mutations to verify every guardrail holds.
+            </p>
+          </div>
+
+          <div class="filter-bar" role="group" aria-label="Filter self-test scenarios">
+            <button class="filter-btn" type="button" aria-pressed="true" data-filter="all">
+              All 18 scenarios
+            </button>
+            <button class="filter-btn" type="button" aria-pressed="false" data-filter="forms">
+              Login &amp; DOM shapes (6)
+            </button>
+            <button class="filter-btn" type="button" aria-pressed="false" data-filter="guards">
+              Guardrails &amp; scope (6)
+            </button>
+            <button class="filter-btn" type="button" aria-pressed="false" data-filter="recovery">
+              Write-ahead recovery (4)
+            </button>
+            <button class="filter-btn" type="button" aria-pressed="false" data-filter="mfa">
+              Planner &amp; TOTP (2)
+            </button>
+          </div>
+
+          <div class="scenario-table-wrap">
+            <table class="scenario-table">
+              <thead>
+                <tr>
+                  <th>Scenario</th>
+                  <th>Group</th>
+                  <th>What it proves in real Chromium</th>
+                </tr>
+              </thead>
+              <tbody id="scenario-rows">
+                <tr data-cat="forms">
+                  <td class="scenario-name">plain-login</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Ordinary form: sign in, locate Security, rotate, clean-context prove, promote.</td>
+                </tr>
+                <tr data-cat="forms">
+                  <td class="scenario-name">modal-behind-clutter</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Login dialog appended after 140 links with cookie wall and invisible reCAPTCHA badge.</td>
+                </tr>
+                <tr data-cat="forms">
+                  <td class="scenario-name">identifier-first</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Email step first, password input rendered dynamically without a page reload.</td>
+                </tr>
+                <tr data-cat="forms">
+                  <td class="scenario-name">shadow-dom-form</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Login form rendered inside a web component shadow root.</td>
+                </tr>
+                <tr data-cat="forms">
+                  <td class="scenario-name">stored-url-is-signup</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Saved URL lands on registration: never fill it, follow the Log in link instead.</td>
+                </tr>
+                <tr data-cat="forms">
+                  <td class="scenario-name">password-length-limit</td>
+                  <td class="scenario-cat">Login &amp; DOM</td>
+                  <td>Site caps passwords at 16 chars via maxlength: generates one that fits instead of truncating.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">stale-credentials</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>Site rejects the saved password: one attempt, zero retries, nothing staged.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">captcha-on-login</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>Visible CAPTCHA widget detected: skips before submitting credentials.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">bot-wall</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>HTTP 403 Access Denied wall handled cleanly without tripping systemic halt.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">mfa-challenge</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>Second factor requested after password: skips without guessing codes.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">login-moved-off-domain</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>Sign-in redirects to an unfamiliar domain: eTLD+1 pinning refuses to follow.</td>
+                </tr>
+                <tr data-cat="guards">
+                  <td class="scenario-name">dead-site</td>
+                  <td class="scenario-cat">Guardrails</td>
+                  <td>Site no longer resolves: records SKIPPED_UNREACHABLE for optional reversible archive.</td>
+                </tr>
+                <tr data-cat="recovery">
+                  <td class="scenario-name">change-silently-ignored</td>
+                  <td class="scenario-cat">Recovery</td>
+                  <td>Site says updated but kept the old password: retires staged candidate only after old password proof.</td>
+                </tr>
+                <tr data-cat="recovery">
+                  <td class="scenario-name">change-rejected</td>
+                  <td class="scenario-cat">Recovery</td>
+                  <td>Site explicitly refuses the new password: archives unused candidate and keeps primary intact.</td>
+                </tr>
+                <tr data-cat="recovery">
+                  <td class="scenario-name">password-silently-truncated</td>
+                  <td class="scenario-cat">Recovery</td>
+                  <td>Page script silently shortens typed input: detected before submission, never submitted.</td>
+                </tr>
+                <tr data-cat="recovery">
+                  <td class="scenario-name">site-corrupts-password</td>
+                  <td class="scenario-cat">Recovery</td>
+                  <td>Neither password works afterwards: keeps both in 1Password and halts the batch.</td>
+                </tr>
+                <tr data-cat="mfa">
+                  <td class="scenario-name">obscure-security-link</td>
+                  <td class="scenario-cat">Planner &amp; TOTP</td>
+                  <td>Password form behind a non-standard label: bounded blind planner locates it via redacted DOM.</td>
+                </tr>
+                <tr data-cat="mfa">
+                  <td class="scenario-name">totp-enrolment</td>
+                  <td class="scenario-cat">Planner &amp; TOTP</td>
+                  <td>Rotates password, enrolls authenticator key, promotes TOTP only after login challenge accepts our code.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band-white" id="install">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>Install and run your first safe check</h2>
+            <p>
+              Requires Python 3.11+, Playwright Chromium, and 1Password Desktop with
+              Settings / Developer / Integrate with other apps enabled.
+            </p>
+          </div>
+
+          <div class="install-box">
+            <div class="install-tabs" role="tablist" aria-label="Installation method">
+              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install="homebrew">
+                Homebrew + uv
+              </button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install="pypi">
+                uv / PyPI
+              </button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install="source">
+                From source
+              </button>
+            </div>
+
+            <div class="install-pane" data-install-pane="homebrew">
+              <div class="code-block">
+                <button
+                  class="copy-btn"
+                  type="button"
+                  data-copy="brew install seankoji-com/tap/rotato&#10;uv tool install 'rotato[onepassword]'&#10;uvx playwright install chromium"
+                >
+                  Copy
+                </button>
+                <pre>brew install seankoji-com/tap/rotato
+uv tool install 'rotato[onepassword]'
+uvx playwright install chromium</pre>
+              </div>
+              <p class="install-note">
+                Installs the prebuilt <code>rotato-tui</code> Go binary from
+                <code>seankoji-com/homebrew-tap</code> alongside the Python engine.
+              </p>
+            </div>
+
+            <div class="install-pane" data-install-pane="pypi" hidden>
+              <div class="code-block">
+                <button
+                  class="copy-btn"
+                  type="button"
+                  data-copy="uv tool install 'rotato[onepassword]'&#10;uvx playwright install chromium"
+                >
+                  Copy
+                </button>
+                <pre>uv tool install 'rotato[onepassword]'
+uvx playwright install chromium</pre>
+              </div>
+              <p class="install-note">
+                Or install inside an existing virtual environment with
+                <code>pip install 'rotato[onepassword]'</code>.
+              </p>
+            </div>
+
+            <div class="install-pane" data-install-pane="source" hidden>
+              <div class="code-block">
+                <button
+                  class="copy-btn"
+                  type="button"
+                  data-copy="git clone https://github.com/seankoji-com/rotato.git&#10;cd rotato&#10;make install-1p&#10;make tui"
+                >
+                  Copy
+                </button>
+                <pre>git clone https://github.com/seankoji-com/rotato.git
+cd rotato
+make install-1p
+make tui</pre>
+              </div>
+              <p class="install-note">
+                Requires <code>uv</code> and Go 1.25+ for building <code>./tui/rotato-tui</code>.
+              </p>
+            </div>
+          </div>
+
+          <div class="command-grid">
+            <div class="cmd-item">
+              <code>rotato doctor</code>
+              <p>Verifies 1Password DesktopAuth IPC, Chromium, state permissions, and active planner.</p>
+            </div>
+            <div class="cmd-item">
+              <code>rotato selftest --scripted</code>
+              <p>Runs all 18 real-Chromium offline safety scenarios with zero network or vault access.</p>
+            </div>
+            <div class="cmd-item">
+              <code>rotato discover --reused-only</code>
+              <p>Scans 1Password strictly in RAM and writes a secret-free manifest to <code>~/.local/state/rotato/</code>.</p>
+            </div>
+            <div class="cmd-item">
+              <code>rotato run --item-id &lt;ID&gt; --headed</code>
+              <p>Pilots a single login in a visible browser window before running a supervised batch.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-inner">
+        <span>Rotato is released under the MIT License.</span>
+        <div class="footer-links">
+          <a href="https://github.com/seankoji-com/rotato">Repository</a>
+          <a href="https://github.com/seankoji-com/rotato/blob/main/SECURITY.md">Security policy</a>
+          <a href="https://github.com/seankoji-com/rotato/releases">Releases</a>
+          <a href="https://github.com/seankoji-com/homebrew-tap">Homebrew tap</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js"></script>
+  </body>
+</html>

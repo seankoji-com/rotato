@@ -1,7 +1,8 @@
-"""Vault adapter protocol, shared value types, and password generator.
+"""Write-ahead vault protocol, shared value types, and password generator.
 
-Any password manager adapter (1Password, Bitwarden, KeePassXC, pass, ...) plugs into Rotato by
-implementing :class:`VaultAdapter` and preserving its four write-ahead invariants:
+Rotato integrates with 1Password Desktop (:class:`rotato.onepassword.OnePasswordAdapter`) via the
+``VaultAdapter`` protocol (also implemented by ``InMemoryVault`` in the offline self-test suite),
+enforcing four write-ahead invariants:
 
 1. **In-memory staging before keystrokes**: ``stage_new_password`` / ``stage_totp`` must durably
    store the candidate secret beside the primary credential and read it back before returning.

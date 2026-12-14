@@ -54,6 +54,7 @@ class RotatoConfig:
     llm_allow_remote: bool = False
     llm_allow_paid_models: bool = False
     planner_cmd: tuple[str, ...] = ()
+    planner_preset: str | None = None
     nav_model: str | None = None
     enable_totp: bool = True
     password_length: int = 20
@@ -129,6 +130,12 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
     else:
         planner_cmd = _as_str_tuple(planner_cmd_raw)
 
+    planner_preset = (
+        os.environ.get("ROTATO_PLANNER_PRESET", "").strip().lower()
+        or str(llm.get("planner_preset") or "").strip().lower()
+        or None
+    )
+
     nav_model = os.environ.get("ROTATO_NAV_MODEL", "").strip() or str(llm.get("nav_model") or "").strip() or None
 
     enable_totp = bool(general.get("enable_totp", True))
@@ -151,6 +158,7 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
         llm_allow_remote=llm_allow_remote,
         llm_allow_paid_models=llm_allow_paid_models,
         planner_cmd=planner_cmd,
+        planner_preset=planner_preset,
         nav_model=nav_model,
         enable_totp=enable_totp,
         password_length=password_length,
@@ -169,7 +177,7 @@ enable_totp = true
 password_length = 20
 
 [vault]
-# Currently supported: "onepassword" (onepassword-sdk DesktopAuth IPC)
+# 1Password DesktopAuth IPC (enable 1Password -> Settings -> Developer -> Integrate with other apps)
 backend = "onepassword"
 # Optional: 1Password Desktop account name or UUID (otherwise uses OP_ACCOUNT or auto-detects)
 # op_account = "Personal"
@@ -199,6 +207,8 @@ trusted_hosts = []
 allow_remote = false
 # Keep false to block accidental paid API-billed model prefixes (api-, openai/, anthropic/, openrouter/):
 allow_paid_models = false
-# Optional local subscription CLI planner command (receives redacted JSON on stdin, emits 1 JSON action):
+# Optional built-in local subscription CLI preset ("claude", "codex", or "gemini"):
+# planner_preset = "claude"
+# Or provide a custom CLI planner command (receives redacted JSON on stdin, emits 1 JSON action):
 # planner_cmd = ["claude", "-p", "--output-format", "text"]
 """

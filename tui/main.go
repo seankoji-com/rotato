@@ -1,8 +1,10 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,6 +16,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
+
+// version is stamped at build time via -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
 
 type paneFocus int
 
@@ -81,6 +86,8 @@ type appModel struct {
 	opIdentity string
 	headed     bool
 	enableTOTP bool
+	noLLM      bool
+	showHelp   bool
 
 	// Data
 	manifest     Manifest
@@ -125,8 +132,9 @@ func initialModel() appModel {
 
 	cols := []table.Column{
 		{Title: "STATUS", Width: 11},
-		{Title: "DOMAIN", Width: 26},
-		{Title: "TITLE", Width: 22},
+		{Title: "REUSE", Width: 6},
+		{Title: "DOMAIN", Width: 24},
+		{Title: "TITLE", Width: 20},
 		{Title: "VAULT", Width: 12},
 	}
 
@@ -322,6 +330,16 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.loadDataCmd()
 
 	case tea.KeyPressMsg:
+		if m.showHelp {
+			switch msg.String() {
+			case "?", "esc", "enter", "q":
+				m.showHelp = false
+			case "ctrl+c":
+				return m, tea.Quit
+			}
+			return m, nil
+		}
+
 		if m.mode == modeVaultPicker {
 			return m.updateVaultPicker(msg)
 		}
@@ -347,6 +365,10 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "ctrl+c", "q":
 			return m, tea.Quit
+
+		case "?":
+			m.showHelp = !m.showHelp
+			return m, nil
 
 		case "tab":
 			if m.focus == focusTable {
@@ -375,6 +397,16 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "o":
 			m.enableTOTP = !m.enableTOTP
+			return m, nil
+
+		case "l":
+			m.noLLM = !m.noLLM
+			if m.noLLM {
+				m.bannerText = "Deterministic-only mode enabled (--no-llm)."
+			} else {
+				m.bannerText = "LLM planner fallback enabled."
+			}
+			m.bannerIsErr = false
 			return m, nil
 
 		case "s":
@@ -420,6 +452,64 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				pollTickCmd(),
 			)
 
+		case "p":
+			if m.busy {
+				return m, nil
+			}
+			sel, ok := m.selectedTarget()
+			if !ok {
+				m.bannerText = "Select an account in the table first (press d to discover)."
+				m.bannerIsErr = true
+				return m, nil
+			}
+			args := []string{
+				"probe",
+				"--manifest", m.backend.Manifest,
+				"--item-id", sel.ItemID,
+			}
+			if m.noLLM {
+				args = append(args, "--no-llm")
+			} else if m.backend.Model != "" {
+				args = append(args, "--model", m.backend.Model)
+			}
+			if m.headed {
+				args = append(args, "--headed")
+			}
+			m.busy = true
+			m.busyLabel = fmt.Sprintf("Probing %s (no credentials)...", sel.RegistrableDomain)
+			m.bannerText = m.busyLabel
+			m.bannerIsErr = false
+			return m, tea.Batch(
+				m.runJobCmd("Probe "+sel.RegistrableDomain, args...),
+				pollTickCmd(),
+			)
+
+		case "x":
+			if m.busy {
+				return m, nil
+			}
+			m.busy = true
+			m.busyLabel = "Running 18-scenario offline Chromium selftest..."
+			m.bannerText = m.busyLabel
+			m.bannerIsErr = false
+			return m, tea.Batch(
+				m.runJobCmd("Offline Selftest", "selftest", "--scripted"),
+				pollTickCmd(),
+			)
+
+		case "g":
+			if m.busy {
+				return m, nil
+			}
+			m.busy = true
+			m.busyLabel = "Generating follow-up report..."
+			m.bannerText = m.busyLabel
+			m.bannerIsErr = false
+			return m, tea.Batch(
+				m.runJobCmd("Follow-up Report", "report", "--reasons"),
+				pollTickCmd(),
+			)
+
 		case "r":
 			if m.busy {
 				return m, nil
@@ -438,7 +528,9 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				"--manifest", m.backend.Manifest,
 				"--item-id", sel.ItemID,
 			}
-			if m.backend.Model != "" {
+			if m.noLLM {
+				args = append(args, "--no-llm")
+			} else if m.backend.Model != "" {
 				args = append(args, "--model", m.backend.Model)
 			}
 			if m.headed {
@@ -467,7 +559,9 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				"run",
 				"--manifest", m.backend.Manifest,
 			}
-			if m.backend.Model != "" {
+			if m.noLLM {
+				args = append(args, "--no-llm")
+			} else if m.backend.Model != "" {
 				args = append(args, "--model", m.backend.Model)
 			}
 			if m.headed {
@@ -605,15 +699,17 @@ func (m *appModel) relayout() {
 	// Table columns fit inside leftW - 6 (border + padding).
 	innerTableW := leftW - 6
 	statusW := 11
+	reuseW := 6
 	vaultW := 12
-	rem := innerTableW - statusW - vaultW - 4
-	if rem < 20 {
-		rem = 20
+	rem := innerTableW - statusW - reuseW - vaultW - 6
+	if rem < 18 {
+		rem = 18
 	}
 	domW := rem * 55 / 100
 	titleW := rem - domW
 	m.tbl.SetColumns([]table.Column{
 		{Title: "STATUS", Width: statusW},
+		{Title: "REUSE", Width: reuseW},
 		{Title: "DOMAIN", Width: domW},
 		{Title: "TITLE", Width: titleW},
 		{Title: "VAULT", Width: vaultW},
@@ -647,8 +743,13 @@ func (m *appModel) rebuildTableRows() {
 			state = row.State
 		}
 		badge, _ := stateBadge(state)
+		reuseLabel := "—"
+		if t.ReuseHostCount >= 2 {
+			reuseLabel = fmt.Sprintf("%dx", t.ReuseHostCount)
+		}
 		rows = append(rows, table.Row{
 			badge,
+			reuseLabel,
 			t.RegistrableDomain,
 			t.Title,
 			t.VaultName,
@@ -728,21 +829,29 @@ func (m appModel) kpiCounts() (total, completed, skipped, attention int) {
 }
 
 func (m appModel) renderHeader() string {
-	brand := m.theme.brand.Render("◆ ROTATO")
+	brandText := "◆ ROTATO"
+	if version != "" && version != "dev" {
+		brandText += " " + version
+	}
+	brand := m.theme.brand.Render(brandText)
 
 	var opPill string
 	if m.opSignedIn {
-		opPill = m.theme.pillOK.Render("● Vault: " + m.opIdentity)
+		opPill = m.theme.pillOK.Render("● 1Password: " + m.opIdentity)
 	} else {
-		opPill = m.theme.pillErr.Render("● Vault: LOCKED (press a)")
+		opPill = m.theme.pillErr.Render("● 1Password: LOCKED (press a)")
 	}
 
-	llmModel := m.backend.Model
-	if llmModel == "" {
-		llmModel = "config default"
+	var llmPill string
+	if m.noLLM {
+		llmPill = m.theme.pillOK.Render("◆ Deterministic (--no-llm)")
+	} else {
+		llmModel := m.backend.Model
+		if llmModel == "" {
+			llmModel = "config default"
+		}
+		llmPill = m.theme.pillInfo.Render("◆ LLM: " + llmModel)
 	}
-	llmLabel := "◆ LLM: " + llmModel
-	llmPill := m.theme.pillInfo.Render(llmLabel)
 	vaultPill := m.theme.pillInfo.Render("Vault: " + m.activeVaultLabel())
 
 	modeStr := "Headed"
@@ -867,12 +976,17 @@ func (m appModel) renderFooter() string {
 	keys := strings.Join([]string{
 		hk("v", "vaults"),
 		hk("d", "discover"),
+		hk("p", "probe"),
+		hk("t", "dry-run"),
 		hk("r", "pilot 1"),
-		hk("b", "batch all"),
+		hk("b", "batch"),
+		hk("x", "selftest"),
+		hk("g", "report"),
+		hk("l", "no-llm"),
 		hk("m", "headed"),
 		hk("o", "totp"),
 		hk("/", "filter"),
-		hk("tab", "pane"),
+		hk("?", "help"),
 		hk("q", "quit"),
 	}, "  ")
 
@@ -957,11 +1071,56 @@ func (m appModel) renderVaultPicker() tea.View {
 	return v
 }
 
+func (m appModel) renderHelpModal() tea.View {
+	cardW := 74
+	if m.width > 0 && m.width-6 < cardW {
+		cardW = m.width - 6
+	}
+	row := func(k, desc string) string {
+		return fmt.Sprintf("  %s  %s", m.theme.keyHint.Width(8).Render(k), m.theme.detailVal.Render(desc))
+	}
+	lines := []string{
+		m.theme.panelTitle.Render("ROTATO OPERATOR CONTROLS"),
+		"",
+		row("v", "Open 1Password vault picker"),
+		row("d", "Discover eligible logins in selected vault(s)"),
+		row("p", "Probe selected site for sign-in form (no credentials)"),
+		row("t", "Dry-run scope & MFA preflight across manifest"),
+		row("r", "Pilot rotation on the selected account"),
+		row("b", "Batch rotate all pending targets (reused passwords first)"),
+		row("x", "Run 18-scenario offline Chromium selftest"),
+		row("g", "Generate human-readable follow-up report"),
+		row("l", "Toggle deterministic-only mode (--no-llm) vs LLM fallback"),
+		row("m / o", "Toggle headed/headless browser and TOTP enrollment"),
+		row("/ / tab", "Filter table rows / switch focus to audit viewport"),
+		row("a / s", "Reconnect 1Password DesktopAuth / refresh state"),
+		"",
+		m.theme.panelTitle.Render("WRITE-AHEAD SAFETY INVARIANTS"),
+		m.theme.auditTS.Render("  1. Stage new password/TOTP in 1Password via IPC before typing a keystroke."),
+		m.theme.auditTS.Render("  2. Verify new password in a clean, cookie-free Chromium context first."),
+		m.theme.auditTS.Render("  3. Never delete a typed password — archive unused candidates instead."),
+		m.theme.auditTS.Render("  4. Planners see only redacted DOM snapshots + opaque secret handles."),
+		m.theme.auditTS.Render("  5. Exclusive .run.lock, CAS checks, max-3 submit budget, lockout circuit breaker."),
+		"",
+		m.theme.keyDesc.Render("Press ? or Esc to return to the dashboard."),
+	}
+	card := m.theme.panelActive.Width(cardW).Padding(1, 2).Render(strings.Join(lines, "\n"))
+	centered := lipgloss.Place(m.width, m.height-2, lipgloss.Center, lipgloss.Center, card)
+	screen := lipgloss.JoinVertical(lipgloss.Left, m.renderHeader(), centered)
+	v := tea.NewView(screen)
+	v.AltScreen = true
+	v.WindowTitle = "Rotato — Help"
+	return v
+}
+
 func (m appModel) View() tea.View {
 	if !m.ready {
 		v := tea.NewView("Initializing Rotato...")
 		v.AltScreen = true
 		return v
+	}
+	if m.showHelp {
+		return m.renderHelpModal()
 	}
 	if m.mode == modeVaultPicker {
 		return m.renderVaultPicker()
@@ -1030,7 +1189,28 @@ func (m appModel) View() tea.View {
 }
 
 func main() {
-	p := tea.NewProgram(initialModel())
+	showVersion := flag.Bool("version", false, "Print version and exit")
+	showVersionShort := flag.Bool("v", false, "Print version and exit")
+	stateDir := flag.String("state-dir", "", "Override ROTATO_STATE_DIR")
+	model := flag.String("model", "", "Override ROTATO_LLM_MODEL")
+	flag.Parse()
+
+	if *showVersion || *showVersionShort {
+		fmt.Printf("rotato-tui %s\n", version)
+		return
+	}
+
+	m := initialModel()
+	if strings.TrimSpace(*stateDir) != "" {
+		m.backend.StateDir = strings.TrimSpace(*stateDir)
+		m.backend.Manifest = filepath.Join(m.backend.StateDir, "manifest.json")
+		m.backend.AuditLog = filepath.Join(m.backend.StateDir, "audit.jsonl")
+	}
+	if strings.TrimSpace(*model) != "" {
+		m.backend.Model = strings.TrimSpace(*model)
+	}
+
+	p := tea.NewProgram(m)
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "rotato-tui error: %v\n", err)
 		os.Exit(1)

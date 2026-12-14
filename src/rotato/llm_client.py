@@ -326,6 +326,23 @@ class OpenAICompatiblePlanner:
         return content
 
 
+# Built-in local subscription CLI planner presets (never shell=True; strictly redacted stdin).
+CLI_PLANNER_PRESETS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "-p", "--output-format", "text"),
+    "codex": ("codex", "exec", "-"),
+    "gemini": ("gemini", "-p", "Return one JSON AgentAction object for the redacted page snapshot on stdin."),
+}
+
+
+def resolve_planner_preset(name: str) -> tuple[str, ...]:
+    """Return the argv tuple for a named CLI planner preset (claude, codex, gemini)."""
+    key = (name or "").strip().lower()
+    if key not in CLI_PLANNER_PRESETS:
+        choices = ", ".join(sorted(CLI_PLANNER_PRESETS))
+        raise ValueError(f"Unknown planner preset {name!r}. Supported presets: {choices}")
+    return CLI_PLANNER_PRESETS[key]
+
+
 class SubprocessCLIPlanner:
     """Extension point for local subscription CLIs (e.g. ``codex``, ``claude``, ``gemini``).
 
@@ -475,6 +492,7 @@ class FallbackPlanner:
 
 
 __all__ = [
+    "CLI_PLANNER_PRESETS",
     "DEFAULT_FALLBACK_MODELS",
     "DEFAULT_LLM_BASE_URL",
     "DEFAULT_LLM_MODEL",
@@ -489,4 +507,5 @@ __all__ = [
     "build_redacted_prompt",
     "is_allowed_zero_api_model",
     "parse_action_json",
+    "resolve_planner_preset",
 ]
