@@ -455,6 +455,7 @@ class PlaywrightSession:
         self._blocked: list[ScopeDecision] = []
         self._dialog_messages: list[str] = []
         self._last_status: int | None = None
+        self._secrets_filled: bool = False
         self._frames: dict[str, Any] = {}
         # Elements present when a page (origin + path) was first seen. Anything absent from this
         # baseline appeared later, as the result of something the harness did.
@@ -484,15 +485,27 @@ class PlaywrightSession:
     def _route_guard(self, route: Any) -> None:
         try:
             req = route.request
+            method = str(getattr(req, "method", "GET") or "GET").upper()
+            is_write = method not in {"GET", "HEAD", "OPTIONS"}
+            secrets_filled = bool(getattr(self, "_secrets_filled", False))
             if req.is_navigation_request():
                 is_main = req.frame.parent_frame is None
-                is_subframe_write = (not is_main) and req.method.upper() not in {"GET", "HEAD"}
+                is_subframe_write = (not is_main) and is_write
                 if is_main or is_subframe_write:
-                    decision = self._decide(req.url)
+                    require_https = secrets_filled and is_write
+                    decision = self._decide(req.url, require_https=require_https)
                     if not decision.allowed:
                         self._blocked.append(decision)
                         route.abort("blockedbyclient")
                         return
+            elif secrets_filled and is_write:
+                # Never allow plaintext HTTP credential POST/PUT/PATCH requests after filling secrets.
+                url = str(getattr(req, "url", "") or "")
+                if url.lower().startswith("http://"):
+                    decision = self._decide(url, require_https=True)
+                    self._blocked.append(decision)
+                    route.abort("blockedbyclient")
+                    return
             if self._local is not None:
                 # Self-test sites are served from memory; nothing in this mode may reach the network.
                 self._local.handle(route)
@@ -870,11 +883,48 @@ class PlaywrightSession:
         except Exception:  # noqa: BLE001
             return
 
+    def _check_submit_destination(self, locator: Any, *, include_default_submit: bool = False) -> None:
+        """Refuse submitting filled secrets to an insecure HTTP or off-domain formaction/action target."""
+        if not getattr(self, "_secrets_filled", False):
+            return
+        try:
+            if include_default_submit:
+                action_url = locator.evaluate(
+                    """el => {
+                      const f = el.form || (el.closest && el.closest('form'));
+                      if (!f) return '';
+                      const defBtn = f.querySelector(
+                        'button:not([type]):not([disabled]), button[type="submit"]:not([disabled]), ' +
+                        'input[type="submit"]:not([disabled])'
+                      );
+                      if (defBtn && defBtn.getAttribute('formaction')) return defBtn.formAction || '';
+                      return f.action || '';
+                    }""",
+                    timeout=2_000,
+                )
+            else:
+                action_url = locator.evaluate(
+                    """el => {
+                      if (el.getAttribute && el.getAttribute('formaction')) return el.formAction || '';
+                      const f = el.form || (el.closest && el.closest('form'));
+                      return f ? (f.action || '') : '';
+                    }""",
+                    timeout=2_000,
+                )
+        except Exception:  # noqa: BLE001
+            return
+        dest = str(action_url or "").strip()
+        if dest:
+            decision = self._decide(dest, require_https=True)
+            if not decision.allowed:
+                raise SecretFillRefused(f"insecure_or_disallowed_submit_action:{decision.reason}")
+
     def click(self, ref: str) -> None:
         off = self._check_committed_url()
         if off is not None:
             raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
         locator = self._locator(ref)
+        self._check_submit_destination(locator, include_default_submit=False)
         try:
             locator.scroll_into_view_if_needed(timeout=2_000)
         except Exception:  # noqa: BLE001
@@ -927,6 +977,7 @@ class PlaywrightSession:
         if handle == SecretHandle.TOTP_CODE and typ not in {"text", "tel", "number", "password"}:
             raise SecretFillRefused(f"code_into_{typ}_field")
         value = secret_box.get(handle)
+        self._secrets_filled = True
         try:
             locator.fill(value, timeout=5_000)
             filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
@@ -946,8 +997,11 @@ class PlaywrightSession:
             raise ActionFailed(f"key_not_allowed:{key[:20]}")
         if ref:
             try:
-                self._locator(ref).press(key, timeout=3_000)
-            except ActionFailed:
+                locator = self._locator(ref)
+                if key == "Enter":
+                    self._check_submit_destination(locator, include_default_submit=True)
+                locator.press(key, timeout=3_000)
+            except (ActionFailed, SecretFillRefused):
                 raise
             except Exception as exc:  # noqa: BLE001
                 raise ActionFailed(f"press_failed:{type(exc).__name__}") from None

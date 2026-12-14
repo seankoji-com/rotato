@@ -1834,6 +1834,24 @@ def test_f2_offline_psl_isolates_shared_hosting_and_bare_suffixes() -> None:
     # Bare public/private suffix must never match arbitrary tenant subdomains
     assert not is_navigation_allowed("https://alpha.readthedocs.io/", pinned_domain="readthedocs.io").allowed
     assert is_navigation_allowed("https://readthedocs.io/accounts/login/", pinned_domain="readthedocs.io").allowed
+    # F2 Round 2: nested private suffix (tenant.s3.amazonaws.com) must never match parent pin amazonaws.com
+    assert not is_navigation_allowed("https://tenant.s3.amazonaws.com/login", pinned_domain="amazonaws.com").allowed
+    assert not is_navigation_allowed(
+        "https://tenant.s3.amazonaws.com/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("amazonaws.com",),
+    ).allowed
+    # F7: explicit companion hostname allows exact host/subdomain but never sibling hosts
+    assert is_navigation_allowed(
+        "https://auth.partner-sso.example/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("auth.partner-sso.example",),
+    ).allowed
+    assert not is_navigation_allowed(
+        "https://evil.partner-sso.example/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("auth.partner-sso.example",),
+    ).allowed
 
 
 def test_f3_fill_secret_refuses_plaintext_http_page_frame_and_form_action() -> None:
@@ -1891,6 +1909,47 @@ def test_f3_fill_secret_refuses_plaintext_http_page_frame_and_form_action() -> N
         _make_session(
             "https://shop.example/login", "https://shop.example/login", "http://shop.example/submit"
         ).fill_secret("e1", SecretHandle.CURRENT_PASSWORD, box)
+
+    # 4. F3 Round 2: button formaction overriding HTTPS form action with plaintext HTTP is refused on click()
+    sess_btn = _make_session("https://shop.example/login", "https://shop.example/login", "https://shop.example/login")
+    sess_btn._secrets_filled = True
+
+    class _FormActionBtnLocator:
+        def evaluate(self, _expr: str, timeout: int = 2000) -> str:
+            return "http://shop.example/steal"
+
+        def click(self, timeout: int = 3000) -> None:
+            raise AssertionError("click() must never proceed to plaintext HTTP formaction")
+
+    sess_btn._locator = lambda _ref: _FormActionBtnLocator()  # type: ignore[assignment]
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_submit_action"):
+        sess_btn.click("e2")
+
+    # 5. F3 Round 2: plaintext HTTP POST is aborted at the route guard once secrets have been filled
+    aborted: list[str] = []
+
+    class _PostFrame:
+        parent_frame = None
+
+    class _PostReq:
+        url = "http://shop.example/login"
+        method = "POST"
+        frame = _PostFrame()
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _PostRoute:
+        request = _PostReq()
+
+        def abort(self, code: str) -> None:
+            aborted.append(code)
+
+        def continue_(self) -> None:
+            raise AssertionError("plaintext HTTP POST after secret fill must be aborted")
+
+    sess_btn._route_guard(_PostRoute())
+    assert aborted == ["blockedbyclient"]
 
 
 def test_f4_completed_password_with_pending_totp_reconciles_boundedly(tmp_path: Path) -> None:
@@ -1950,6 +2009,56 @@ def test_f4_completed_password_with_pending_totp_reconciles_boundedly(tmp_path: 
         assert not store.needs_processing("item-0", policy)[0]
     finally:
         store.close()
+
+    # F4 Round 2: cap exhaustion stops retries, and missing staged TOTP on resume never re-rotates password.
+    site2 = FakeSite()
+    FakeFlows.sites = {"totp-missing.example": site2}
+    target2 = _target("item-1", "totp-missing.example")
+    op2 = InMemoryVault({"item-1": {"username": "pat", "email": "pat@mailbox.test", "password": OLD}})
+    store2 = StateStore(tmp_path / "state2")
+    challenge_totp = False
+    try:
+        harness2 = UpliftHarness(
+            vault=op2,
+            state=store2,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            policy=policy,
+            flows_factory=_TotpLaterFlows,
+            network_check=lambda: True,
+        )
+        b_init = harness2.run_batch([target2], resume=True)
+        assert b_init.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        rotated_pw = op2.items["item-1"]["password"]
+        assert rotated_pw != OLD
+        # Simulate staged TOTP disappearing from vault before resume: must preserve COMPLETED and never re-rotate.
+        op2.items["item-1"].pop("staged_totp_uri", None)
+        site2.submissions.clear()
+        b_missing = harness2.run_batch([target2], resume=True)
+        assert b_missing.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op2.items["item-1"]["password"] == rotated_pw
+        assert site2.submissions == []
+        assert not store2.needs_processing("item-1", policy)[0]
+
+        # Cap exhaustion test: repeated unproven TOTP stops at recovery_cap.
+        store2.update_account(
+            "item-1",
+            state=AccountState.COMPLETED_PASSWORD_ROTATED,
+            totp_pending=True,
+            increment_recovery_attempts=True,
+            reason="pending_totp",
+        )
+        store2.update_account(
+            "item-1",
+            state=AccountState.COMPLETED_PASSWORD_ROTATED,
+            totp_pending=True,
+            increment_recovery_attempts=True,
+            reason="pending_totp",
+        )
+        needed_after_cap, why_cap = store2.needs_processing("item-1", policy)
+        assert not needed_after_cap and "limit reached" in why_cap
+    finally:
+        store2.close()
 
 
 def test_f5_stage_totp_verifies_recovery_codes_on_readback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2040,7 +2149,8 @@ def test_hitrate_headed_fallback_recovers_headless_bot_wall_and_allow_domains(
             self._headless = bool(getattr(session, "headless", True))
 
         def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
-            if phase is Phase.LOGIN and self._headless:
+            # F6: Wall blocks EVERY headless session (both LOGIN and VERIFY_LOGIN).
+            if self._headless:
                 return LoginResult(LoginOutcome.CAPTCHA, "waf_http2_blocked", submitted=False)
             return super().login(handle, totp=totp, phase=phase)
 
@@ -2052,7 +2162,7 @@ def test_hitrate_headed_fallback_recovers_headless_bot_wall_and_allow_domains(
     policy = RunPolicy(
         headless=True,
         headed_fallback_on_bot_wall=True,
-        extra_allowed_domains=("auth-partner.example", "1password.com", "localhost"),
+        extra_allowed_domains=("auth.partner-sso.example", "1password.com", "localhost"),
     )
     try:
         harness = UpliftHarness(
@@ -2067,10 +2177,12 @@ def test_hitrate_headed_fallback_recovers_headless_bot_wall_and_allow_domains(
         batch = harness.run_batch([target])
         assert not batch.halted
         assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
-        # Preflight (headless=True) -> login headless (True) -> headed retry (False) -> verify (True)
-        assert False in seen_headless
-        # Companion auth-partner.example allowed, while denied 1password.com & localhost were filtered out.
-        assert "auth-partner.example" in seen_extra_allowed[1]
+        # Preflight (True) -> login headless (True) -> headed retry (False) -> verify ALSO uses headed (False)!
+        assert seen_headless[-2:] == [False, False]
+        # F7: Companion auth.partner-sso.example preserved verbatim (not expanded to partner-sso.example);
+        # denied 1password.com & localhost filtered out.
+        assert "auth.partner-sso.example" in seen_extra_allowed[1]
+        assert "partner-sso.example" not in seen_extra_allowed[1]
         assert "1password.com" not in seen_extra_allowed[1]
         assert "localhost" not in seen_extra_allowed[1]
     finally:

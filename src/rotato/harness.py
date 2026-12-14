@@ -132,6 +132,7 @@ class _Account:
     staged_totp: TotpConfig | None = None
     existing_totp: TotpConfig | None = None
     already_rotated: bool = False
+    use_headed: bool = False
     signed_in: bool = False
     systemic: bool = False
     safety: bool = False
@@ -499,8 +500,8 @@ class UpliftHarness:
                 allowed.append(decision.registrable_domain)
         for extra in self.policy.extra_allowed_domains:
             decision = evaluate_url_scope(f"https://{extra.strip().lstrip('.')}/", self.policy.extra_denied_domains)
-            if decision.allowed and decision.registrable_domain not in {target.registrable_domain, *allowed}:
-                allowed.append(decision.registrable_domain)
+            if decision.allowed and decision.host not in {target.registrable_domain, *allowed}:
+                allowed.append(decision.host)
         return self.browser_factory.open_session(
             pinned_domain=target.registrable_domain,
             extra_allowed_domains=tuple(allowed),
@@ -596,6 +597,14 @@ class UpliftHarness:
             return self._reconcile(ctx, confirmed=False, probe_url=str(row.get("auth_probe_url") or ""))
 
         unfinished = bool(creds.staged_new_password or staged_totp_uri)
+        if row_state is AccountState.COMPLETED_PASSWORD_ROTATED and not unfinished:
+            # Password was already rotated and staged TOTP is no longer in vault: preserve completion, never re-rotate.
+            return self._finish(
+                ctx,
+                AccountState.COMPLETED_PASSWORD_ROTATED,
+                "already_rotated_staged_totp_cleared_in_vault",
+                totp_pending=False,
+            )
         if (creds.existing_totp_uri or creds.has_passkey) and not unfinished:
             return self._finish(ctx, AccountState.SKIPPED_HAS_MFA, "existing_totp_or_passkey_in_vault")
 
@@ -649,6 +658,7 @@ class UpliftHarness:
                 and _display_available()
             ):
                 ctx.record(Phase.LOGIN.value, "headed_fallback", "retry", login.reason)
+                ctx.use_headed = True
                 session.close()
                 session = None
                 session = self._open_session(target, headless=False)
@@ -920,7 +930,7 @@ class UpliftHarness:
             return ctx.probe_control[probe_url]
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 45))
             # If the unauthenticated session sees an authenticated page, the probe URL is NOT proof of login.
             anon_accessible = bool(flows.probe_authenticated(probe_url))
@@ -946,10 +956,24 @@ class UpliftHarness:
             return Verdict(False, False, "password_not_available")
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
             # Proof must not be starved by a slow main session.
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
             result: LoginResult = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
+            if (
+                self.policy.headless
+                and not ctx.use_headed
+                and self.policy.headed_fallback_on_bot_wall
+                and _is_headless_bot_wall(result)
+                and _display_available()
+            ):
+                ctx.record(Phase.VERIFY_LOGIN.value, "headed_fallback", "retry", result.reason)
+                ctx.use_headed = True
+                session.close()
+                session = None
+                session = self._open_session(ctx.target, headless=False)
+                flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
+                result = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
             ctx.record(Phase.VERIFY_LOGIN.value, f"verify_{handle.value.lower()}", result.outcome.value, result.reason)
             if result.outcome is LoginOutcome.LOCKOUT:
                 return Verdict(False, False, f"lockout:{result.reason}", result.totp_used, locked_out=True)

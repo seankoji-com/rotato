@@ -248,15 +248,21 @@ def is_navigation_allowed(
     if _is_public_or_tenant_suffix(pinned):
         if base.host == pinned:
             return base
-    elif base.registrable_domain == pinned or _matches_domain_suffix(base.host, pinned):
+    elif base.registrable_domain == pinned:
         return base
 
     for allowed_extra in extra_allowed_domains:
         extra_norm = _normalize_host(allowed_extra)
+        if not extra_norm:
+            continue
         if _is_public_or_tenant_suffix(extra_norm):
             matched = base.host == extra_norm
         else:
-            matched = _matches_domain_suffix(base.host, extra_norm)
+            extra_reg = extract_registrable_domain(extra_norm)
+            if extra_norm == extra_reg:
+                matched = base.registrable_domain == extra_reg
+            else:
+                matched = base.registrable_domain == extra_reg and _matches_domain_suffix(base.host, extra_norm)
         if matched:
             return ScopeDecision(
                 True,
