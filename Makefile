@@ -18,8 +18,10 @@ lint:
 	uv run --extra dev ruff check src tests
 	uv run --extra dev ruff format --check src tests
 
+VERSION ?= dev
+
 tui:
-	cd tui && go build -o rotato-tui .
+	cd tui && go build -ldflags "-s -w -X main.version=$(VERSION)" -o rotato-tui .
 
 tui-test:
 	cd tui && go test -v ./...

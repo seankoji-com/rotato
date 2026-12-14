@@ -1,8 +1,10 @@
 # rotato
 
-**Deterministic, zero-lockout credential rotation and TOTP enrollment harness — with a Charm v2 Go TUI.**
+**Deterministic, zero-lockout 1Password credential rotation and TOTP enrollment harness — with a Charm v2 Go TUI.**
 
-Rotato rotates weak or reused web passwords and enrolls RFC 6238 authenticator apps (TOTP) under strict write-ahead, clean-context verification, and zero-secret-exposure invariants. Most login, navigation, password-change, and proof flows run deterministically in Python + Playwright Chromium; an optional local or subscription-backed LLM is consulted only as a bounded, blind helper when a site layout is unfamiliar.
+[Documentation & Interactive Vault Simulator](https://seankoji-com.github.io/rotato/) · [Releases](https://github.com/seankoji-com/rotato/releases) · [Security Policy](SECURITY.md)
+
+Rotato rotates weak or reused web passwords in **1Password Desktop** and enrolls RFC 6238 authenticator apps (TOTP) under strict write-ahead, clean-context verification, and zero-secret-exposure invariants. Most login, navigation, password-change, and proof flows run deterministically in Python + Playwright Chromium; an optional local or subscription-backed LLM is consulted only as a bounded, blind helper when a site layout is unfamiliar.
 
 ---
 
@@ -52,20 +54,37 @@ flowchart TD
 
 ### 1. Install
 
-Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and (for the optional TUI) Go 1.25+.
+Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), 1Password Desktop (`Settings -> Developer -> Integrate with other apps`), and (for building the TUI from source) Go 1.25+.
+
+**Homebrew (prebuilt Go TUI) + `uv` (Python engine):**
+
+```bash
+brew install seankoji-com/tap/rotato
+uv tool install 'rotato[onepassword]'
+playwright install chromium
+```
+
+**From source:**
 
 ```bash
 git clone https://github.com/seankoji-com/rotato.git
 cd rotato
 
-# Install Python engine + Playwright Chromium (add --extra onepassword for 1Password SDK)
+# Install Python engine + Playwright Chromium + 1Password SDK
 uv sync --extra dev --extra onepassword
 uv run playwright install chromium
+make tui
 ```
 
-### 2. Run the 18-Scenario Offline Self-Test (Real Chromium, Zero Network)
+### 2. Verify Your Environment & Run the 18-Scenario Offline Self-Test
 
-Prove every safety invariant locally against built-in fake websites before touching any real account:
+Check 1Password DesktopAuth IPC, Chromium, state permissions, and active planner config:
+
+```bash
+uv run rotato doctor
+```
+
+Prove every safety invariant locally against 18 built-in fake websites (real Chromium, zero network, zero vault mutations):
 
 ```bash
 uv run rotato selftest --scripted
@@ -109,11 +128,11 @@ uv run rotato report --reasons
 ### 5. Launch the Charm v2 Go TUI
 
 ```bash
-make tui
-./tui/rotato-tui
+rotato-tui        # if installed via Homebrew
+# or ./tui/rotato-tui when built from source
 ```
 
-TUI keybindings: `v` vault picker • `d` discover • `t` dry-run • `r` pilot selected • `b` batch all • `m` headed/headless • `o` TOTP on/off • `/` filter • `tab` switch pane • `q` quit.
+TUI keybindings: `v` vault picker • `d` discover • `p` probe selected (no credentials) • `t` dry-run • `r` pilot selected • `b` batch all • `x` 18-scenario offline selftest • `g` follow-up report • `l` toggle deterministic-only (`--no-llm`) • `m` headed/headless • `o` TOTP on/off • `/` filter • `tab` switch pane • `?` help • `q` quit.
 
 ---
 
@@ -126,30 +145,35 @@ Rotato is built to run at **$0 API cost**:
 - **Refusal & outage fallback chain**: Configure `fallback_models` in `config.toml` (or repeatable `--fallback-model`) to fall back transparently if a primary model refuses a security-settings turn or is unavailable.
 - **Paid-model & remote-host guards**: Refuses public LLM URLs (unless `--allow-remote-llm`) and paid API-billed prefixes (`api-`, `openai/`, `anthropic/`, `openrouter/`, unless `--allow-paid-models`).
 
-### Local Subscription CLI Planners (`codex`, `claude`, `gemini`)
+### Local Subscription CLI Planners (`--planner-preset claude|codex|gemini`)
 
-Rotato includes a `SubprocessCLIPlanner` extension point (`--planner-cmd` or `llm.planner_cmd` in `config.toml`) so you can plug in local subscription-backed CLIs without paying per-token API fees:
+Rotato includes built-in presets on top of `SubprocessCLIPlanner` so you can plug in local subscription-backed CLIs without paying per-token API fees:
+
+```bash
+uv run rotato run --item-id <ITEM_ID> --planner-preset claude --headed
+# Or configure permanently in ~/.config/rotato/config.toml:
+```
 
 ```toml
 [llm]
-# Receives the redacted system instructions + scrubbed page JSON on stdin,
-# and returns one AgentAction JSON object on stdout.
-planner_cmd = ["claude", "-p", "--output-format", "text"]
-# Or a thin wrapper around `codex exec` or `gemini -p`
+# Built-in presets: "claude", "codex", or "gemini"
+planner_preset = "claude"
+# Or provide a custom command receiving redacted JSON on stdin:
+# planner_cmd = ["claude", "-p", "--output-format", "text"]
 ```
 
 Because `build_redacted_prompt()` runs `PageSnapshot.to_prompt_dict()`, `SecretBox.scrub_obj()`, and `SecretBox.assert_no_secrets()` *before* spawning the subprocess (with `shell=False`), raw passwords, emails, and TOTP secrets never reach stdin.
 
 ---
 
-## Adding Another Password Manager (`VaultAdapter`)
+## 1Password DesktopAuth IPC Integration
 
-1Password (`OnePasswordAdapter` via `onepassword-sdk` `DesktopAuth`) is built in behind the backend-neutral [`VaultAdapter`](src/rotato/vault.py) protocol. To add **Bitwarden**, **KeePassXC**, or **pass**, implement `VaultAdapter` while upholding its four write-ahead invariants:
+Rotato is built specifically for **1Password Desktop** via `onepassword-sdk` (`DesktopAuth` IPC) — zero service-account tokens, zero vault exports, and zero plaintext files on disk:
 
-1. `stage_new_password` / `stage_totp`: store in memory/IPC beside the primary secret and read-back verify before returning.
-2. CAS conflict check: refuse to overwrite an existing different staged secret.
-3. `promote_staged_password` / `promote_staged_totp`: archive previous secret to `uplift_previous_password`, verify read-back of the new primary, and delete the staged field last.
-4. `clear_staged_password`: move an unused staged password to `uplift_unused_password`; never permanently delete a typed password.
+1. `stage_new_password` / `stage_totp`: stores candidate secrets in `uplift_staged_password` / `uplift_staged_totp` beside the untouched primary field and verifies read-back before returning.
+2. CAS conflict check: refuses to overwrite an existing different staged secret.
+3. `promote_staged_password` / `promote_staged_totp`: archives the previous password in `uplift_previous_password`, updates the primary password or native TOTP field, confirms read-back, and removes the staged field last.
+4. `clear_staged_password`: moves an unused staged password to `uplift_unused_password`; never permanently deletes a typed password.
 
 ---
 

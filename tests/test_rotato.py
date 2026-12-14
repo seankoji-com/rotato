@@ -1671,3 +1671,68 @@ def test_cli_config_init_and_status_with_accounts(tmp_path: Path, capsys: pytest
     assert cli.main(["--state-dir", str(state_dir), "status", "--with-accounts"]) == cli.EXIT_OK
     payload = json.loads(capsys.readouterr().out)
     assert "summary" in payload and "item-1" in payload["accounts"]
+
+
+def test_planner_presets_and_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rotato.config import load_config
+    from rotato.llm_client import CLI_PLANNER_PRESETS, SubprocessCLIPlanner, resolve_planner_preset
+
+    assert set(CLI_PLANNER_PRESETS) == {"claude", "codex", "gemini"}
+    assert resolve_planner_preset("claude")[0] == "claude"
+    with pytest.raises(ValueError, match="Unknown planner preset"):
+        resolve_planner_preset("nonexistent")
+
+    cfg_file = tmp_path / "rotato.toml"
+    cfg_file.write_text('[llm]\nplanner_preset = "codex"\n', encoding="utf-8")
+    monkeypatch.delenv("ROTATO_PLANNER_PRESET", raising=False)
+    monkeypatch.delenv("ROTATO_PLANNER_CMD", raising=False)
+    cfg = load_config(cfg_file)
+    assert cfg.planner_preset == "codex"
+
+    parser = cli.build_parser(cfg)
+    args = parser.parse_args(["run"])
+    planner = cli._planner(args, cfg, args.model)
+    assert isinstance(planner, SubprocessCLIPlanner)
+    assert planner.command == CLI_PLANNER_PRESETS["codex"]
+    assert planner.model == "preset:codex"
+
+    # Explicit --no-llm overrides preset
+    args_no_llm = parser.parse_args(["run", "--no-llm"])
+    assert cli._planner(args_no_llm, cfg, args_no_llm.model) is None
+
+    # Explicit --planner-cmd overrides preset
+    args_cmd = parser.parse_args(["run", "--planner-cmd", "my-custom-planner --json"])
+    planner_cmd = cli._planner(args_cmd, cfg, args_cmd.model)
+    assert isinstance(planner_cmd, SubprocessCLIPlanner)
+    assert planner_cmd.command == ("my-custom-planner", "--json")
+
+
+def test_cli_doctor_json_and_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "_check_playwright_chromium", lambda: (True, "Chromium installed (chrome)"))
+    state_dir = tmp_path / "state"
+    cfg_file = tmp_path / "rotato.toml"
+    code = cli.main(
+        [
+            "--config",
+            str(cfg_file),
+            "--state-dir",
+            str(state_dir),
+            "doctor",
+            "--skip-vault",
+            "--no-llm",
+            "--json",
+        ]
+    )
+    assert code == cli.EXIT_OK
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[-1].startswith("RESULT ")
+    result_line = json.loads(lines[-1][len("RESULT ") :])
+    assert result_line["command"] == "doctor" and result_line["ok"] is True
+    report = json.loads("\n".join(lines[:-1]))
+    assert report["ok"] is True
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert by_name["onepassword"]["ok"] is True
+    assert by_name["playwright"]["ok"] is True
+    assert by_name["planner"]["detail"] == "deterministic-only (--no-llm)"

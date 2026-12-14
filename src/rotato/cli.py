@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import shlex
+import shutil
 import signal
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,9 +25,11 @@ from rotato.config import (
 )
 from rotato.harness import UpliftHarness, halt_explanation
 from rotato.llm_client import (
+    CLI_PLANNER_PRESETS,
     FallbackPlanner,
     OpenAICompatiblePlanner,
     SubprocessCLIPlanner,
+    resolve_planner_preset,
 )
 from rotato.models import ENGINE_VERSION, AccountTarget, RunPolicy
 from rotato.onepassword import OnePasswordAdapter
@@ -124,10 +129,7 @@ def _build_vault(args: argparse.Namespace, cfg: RotatoConfig, *, dry_run: bool =
     if backend == "onepassword":
         account = getattr(args, "op_account", None) or cfg.op_account
         return OnePasswordAdapter(account_name=account, dry_run=dry_run)
-    raise ValueError(
-        f"Unsupported vault backend {backend!r}. Currently built-in: 'onepassword'. "
-        "Implement rotato.vault.VaultAdapter to add another password manager."
-    )
+    raise ValueError(f"Unsupported vault backend {backend!r}. Rotato uses 1Password DesktopAuth ('onepassword').")
 
 
 def _merge_denied(cfg: RotatoConfig, cli_values: list[str] | None) -> tuple[str, ...]:
@@ -150,6 +152,10 @@ def _planner(
 
     if cmd_argv:
         return SubprocessCLIPlanner(cmd_argv)
+
+    preset = getattr(args, "planner_preset", None) or cfg.planner_preset
+    if preset:
+        return SubprocessCLIPlanner(resolve_planner_preset(preset), name=f"preset:{preset.lower()}")
 
     if not model:
         return None
@@ -234,6 +240,104 @@ def cmd_auth_check(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         return EXIT_OK if ok else EXIT_HALTED
     finally:
         vault.close()
+
+
+def _check_playwright_chromium() -> tuple[bool, str]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False, "playwright not installed"
+    try:
+        with sync_playwright() as pw:
+            exe = Path(pw.chromium.executable_path)
+            if exe.is_file():
+                return True, f"Chromium installed ({exe.name})"
+            return False, "Chromium binary missing (run `uv run playwright install chromium`)"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Playwright check failed: {type(exc).__name__}"
+
+
+def cmd_doctor(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    """Read-only environment health check (1Password DesktopAuth, Chromium, state dir, planner, TUI)."""
+    checks: list[dict[str, Any]] = []
+
+    py_ver = platform.python_version()
+    py_ok = sys.version_info >= (3, 11)
+    checks.append({"name": "python", "ok": py_ok, "detail": f"Python {py_ver}"})
+
+    cfg_path = resolve_config_path(args.config)
+    cfg_detail = (
+        f"{cfg_path} (loaded)" if cfg_path.is_file() else f"{cfg_path} (using defaults; run `rotato config-init`)"
+    )
+    checks.append({"name": "config", "ok": True, "detail": cfg_detail})
+
+    state_dir = Path(args.state_dir).expanduser()
+    if state_dir.exists():
+        mode = stat.S_IMODE(state_dir.stat().st_mode)
+        perms_ok = (mode & 0o077) == 0
+        checks.append(
+            {
+                "name": "state_dir",
+                "ok": perms_ok,
+                "detail": f"{state_dir} (mode {oct(mode)})" + ("" if perms_ok else " — expected 0700"),
+            }
+        )
+    else:
+        checks.append({"name": "state_dir", "ok": True, "detail": f"{state_dir} (will be created with mode 0700)"})
+
+    if args.skip_vault:
+        checks.append({"name": "onepassword", "ok": True, "detail": "skipped (--skip-vault)"})
+    else:
+        vault = _build_vault(args, cfg)
+        try:
+            op_ok, op_msg = vault.health()
+        finally:
+            vault.close()
+        checks.append({"name": "onepassword", "ok": op_ok, "detail": op_msg})
+
+    pw_ok, pw_msg = _check_playwright_chromium()
+    checks.append({"name": "playwright", "ok": pw_ok, "detail": pw_msg})
+
+    planner = _planner(args, cfg, args.model)
+    if planner is None:
+        checks.append({"name": "planner", "ok": True, "detail": "deterministic-only (--no-llm)"})
+    elif args.check_planner:
+        pl_ok, pl_msg = planner.health()
+        checks.append({"name": "planner", "ok": pl_ok, "detail": pl_msg})
+    else:
+        checks.append(
+            {
+                "name": "planner",
+                "ok": True,
+                "detail": f"configured: {getattr(planner, 'model', 'custom')} (pass --check-planner to probe)",
+            }
+        )
+
+    tui_bin = shutil.which("rotato-tui")
+    tui_detail = f"found at {tui_bin}" if tui_bin else "not on PATH (optional; install via Homebrew or `make tui`)"
+    checks.append({"name": "tui", "ok": True, "detail": tui_detail})
+
+    all_ok = all(item["ok"] for item in checks)
+    payload = {"ok": all_ok, "version": __version__, "engine_version": ENGINE_VERSION, "checks": checks}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Rotato v{__version__} (engine v{ENGINE_VERSION}) doctor")
+        for item in checks:
+            mark = "OK  " if item["ok"] else "FAIL"
+            print(f"  [{mark}] {item['name']:<12} {item['detail']}")
+    _emit_result(
+        {
+            "command": "doctor",
+            "ok": all_ok,
+            "summary": (
+                f"Doctor: {sum(1 for c in checks if c['ok'])}/{len(checks)} checks passed."
+                if all_ok
+                else f"Doctor found {sum(1 for c in checks if not c['ok'])} issue(s)."
+            ),
+        }
+    )
+    return EXIT_OK if all_ok else EXIT_HALTED
 
 
 def cmd_vaults(args: argparse.Namespace, cfg: RotatoConfig) -> int:
@@ -677,6 +781,12 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
             help="Allow paid API-billed model prefixes (api-, openrouter/, openai/, anthropic/)",
         )
         p.add_argument(
+            "--planner-preset",
+            default=None,
+            choices=sorted(CLI_PLANNER_PRESETS),
+            help="Built-in local subscription CLI planner preset (claude, codex, gemini); receives redacted JSON only",
+        )
+        p.add_argument(
             "--planner-cmd",
             default=None,
             help="Local CLI planner command (e.g. 'claude -p --output-format text'); receives redacted JSON on stdin",
@@ -687,8 +797,19 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     p_cfg.add_argument("--stdout", action="store_true", help="Print example config to stdout instead of writing")
     p_cfg.set_defaults(func=cmd_config_init)
 
-    p_auth = sub.add_parser("auth-check", help="Verify vault connectivity")
+    p_auth = sub.add_parser("auth-check", help="Verify 1Password DesktopAuth IPC connectivity")
     p_auth.set_defaults(func=cmd_auth_check)
+
+    p_doc = sub.add_parser("doctor", help="Check 1Password DesktopAuth, Playwright Chromium, state dir, and planner")
+    p_doc.add_argument("--json", action="store_true", help="Output structured JSON report")
+    p_doc.add_argument("--skip-vault", action="store_true", help="Skip 1Password DesktopAuth check (offline mode)")
+    p_doc.add_argument(
+        "--check-planner",
+        action="store_true",
+        help="Send a redacted health probe to the active planner",
+    )
+    add_llm(p_doc)
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_vaults = sub.add_parser("vaults", help="List accessible vaults (JSON)")
     p_vaults.set_defaults(func=cmd_vaults)

@@ -27,6 +27,8 @@ jobs:
           uv run ruff format --check src tests
       - name: Run pytest (unit + 18-scenario Chromium E2E)
         run: uv run pytest -v
+      - name: Build wheel and sdist
+        run: uv build
 
   tui:
     name: Go TUI (go test + go build)
@@ -42,4 +44,6 @@ jobs:
       - name: Run Go tests
         run: go test -v -race ./...
       - name: Build TUI binary
-        run: go build -o rotato-tui .
+        run: |
+          go build -ldflags "-s -w -X main.version=ci" -o rotato-tui .
+          ./rotato-tui -v

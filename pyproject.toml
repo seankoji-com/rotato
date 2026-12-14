@@ -43,7 +43,8 @@ dev = [
 rotato = "rotato.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/seankoji-com/rotato"
+Homepage = "https://seankoji-com.github.io/rotato/"
+Documentation = "https://seankoji-com.github.io/rotato/"
 Repository = "https://github.com/seankoji-com/rotato"
 Issues = "https://github.com/seankoji-com/rotato/issues"
 

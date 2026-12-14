@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-python:
+    name: Build Python package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Verify built wheel
+        run: |
+          uv venv /tmp/verify-venv
+          uv pip install --python /tmp/verify-venv/bin/python dist/*.whl
+          /tmp/verify-venv/bin/rotato --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+  build-tui:
+    name: Build Go TUI binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tui/go.mod
+      - name: Cross-compile rotato-tui archives
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p release-assets
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="$(mktemp -d)"
+            (
+              cd tui
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
+                -o "${STAGE}/rotato-tui" .
+            )
+            cp LICENSE README.md "${STAGE}/"
+            tar -C "${STAGE}" -czf "release-assets/rotato-tui_${VERSION}_${GOOS}_${GOARCH}.tar.gz" rotato-tui LICENSE README.md
+            rm -rf "${STAGE}"
+          done
+          (
+            cd release-assets
+            sha256sum rotato-tui_*.tar.gz > checksums.txt
+          )
+          cat release-assets/checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tui-dist
+          path: release-assets/*
+
+  release:
+    name: Create GitHub Release
+    needs: [build-python, build-tui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: release-bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: tui-dist
+          path: release-bundle
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-bundle/rotato-tui_*.tar.gz
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-bundle/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" release-bundle/* \
+              --title "Rotato ${RELEASE_TAG}" \
+              --generate-notes
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: [release]
+    if: vars.PYPI_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rotato
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
