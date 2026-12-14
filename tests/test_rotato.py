@@ -1,0 +1,1673 @@
+"""Tests for rotato: pure decision logic, the supervisor state machine, and (when a
+browser is available) the real harness driving real Chromium against in-memory fake websites."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rotato import cli
+from rotato.agent import PhaseAgent
+from rotato.browser import PlaywrightSession
+from rotato.classify import (
+    detect_captcha,
+    detect_mfa_challenge,
+    element_kind,
+    extract_recovery_codes,
+    extract_totp_from_text,
+    find_change_form,
+    find_change_result,
+    find_login_form,
+    find_login_rejection,
+    login_entry_candidates,
+    nav_candidates,
+)
+from rotato.flows import (
+    ChangeResult,
+    LoginOutcome,
+    LoginResult,
+    NavResult,
+    SiteFlows,
+    SubmissionBudget,
+    TotpResult,
+)
+from rotato.harness import UpliftHarness, is_archivable_non_functional
+from rotato.llm_client import (
+    FallbackPlanner,
+    OpenAICompatiblePlanner,
+    PlannerRefused,
+    PlannerUnavailable,
+    is_allowed_zero_api_model,
+    parse_action_json,
+)
+from rotato.models import (
+    ENGINE_VERSION,
+    AccountState,
+    AccountTarget,
+    ActionType,
+    AgentAction,
+    FailureClass,
+    PageElement,
+    PageSnapshot,
+    Phase,
+    RunPolicy,
+    SecretHandle,
+    mask_codes,
+)
+from rotato.onepassword import (
+    PREVIOUS_FIELD_LABEL,
+    STAGED_FIELD_LABEL,
+    STAGED_TOTP_FIELD_LABEL,
+    UNUSED_FIELD_LABEL,
+    OnePasswordAdapter,
+    OnePasswordError,
+    VaultRecord,
+    _safe_op_error,
+    generate_strong_password,
+)
+from rotato.redaction import SecretBox, SecretLeakError
+from rotato.scope import (
+    evaluate_url_scope,
+    extract_registrable_domain,
+    is_navigation_allowed,
+    is_trusted_local_llm_url,
+)
+from rotato.selftest import InMemoryVault
+from rotato.state import RunLockError, StateStore, acquire_run_lock
+from rotato.totp import generate_totp, parse_otpauth_uri
+
+OLD = "Old-Reused-Passw0rd!42"
+
+
+# ---------------------------------------------------------------------------
+# Scope, redaction, TOTP
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://router.home.arpa/login",
+        "https://nas.lan/",
+        "https://intranet.internal/auth",
+        "http://192.168.0.10:5000/",
+        "http://10.0.0.1/",
+        "http://127.0.0.1:8080/",
+        "http://100.64.0.10/",
+        "https://8.8.8.8/",
+        "https://my.1password.com/signin",
+        "https://vault.bitwarden.com/",
+        "https://lastpass.com/login",
+        "https://pass.proton.me/",
+        "http://printer.local/",
+        "http://localhost/login",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+    ],
+)
+def test_scope_blocks_local_ips_internal_tlds_and_password_managers(url: str) -> None:
+    assert not evaluate_url_scope(url).allowed, f"Expected {url} to be blocked"
+
+
+def test_scope_pins_registrable_domain_and_honours_item_urls() -> None:
+    decision = evaluate_url_scope("https://auth.mybank.com.au/login")
+    assert decision.allowed and decision.registrable_domain == "mybank.com.au"
+    assert extract_registrable_domain("sub.shop.co.uk") == "shop.co.uk"
+    assert is_navigation_allowed("https://security.mybank.com.au/mfa", pinned_domain="mybank.com.au").allowed
+    assert not is_navigation_allowed("https://evil.com/phish", pinned_domain="mybank.com.au").allowed
+    assert not is_navigation_allowed("https://mybank.com.au.evil.com/x", pinned_domain="mybank.com.au").allowed
+    # A second domain is reachable only when the same 1Password item lists it, and never past the denylist.
+    assert is_navigation_allowed(
+        "https://id.portal.example/x", pinned_domain="mybank.com.au", extra_allowed_domains=("portal.example",)
+    ).allowed
+    assert not is_navigation_allowed(
+        "https://my.1password.com/signin", pinned_domain="mybank.com.au", extra_allowed_domains=("1password.com",)
+    ).allowed
+    assert not is_navigation_allowed(
+        "https://admin.corp.example/",
+        pinned_domain="mybank.com.au",
+        extra_denied_domains=("corp.example",),
+        extra_allowed_domains=("corp.example",),
+    ).allowed
+
+
+def test_llm_url_guard_rejects_public_endpoints() -> None:
+    assert is_trusted_local_llm_url("http://10.0.0.4:11434/v1")[0]
+    assert is_trusted_local_llm_url("http://127.0.0.1:11434/v1")[0]
+    assert is_trusted_local_llm_url("http://llm-box.local:8000/v1")[0]
+    assert is_trusted_local_llm_url("https://llm.corp.example/v1", trusted_hosts=("corp.example",))[0]
+    assert is_trusted_local_llm_url("https://api.openai.com/v1", allow_remote=True)[0]
+    assert not is_trusted_local_llm_url("https://api.openai.com/v1")[0]
+    with pytest.raises(ValueError, match="untrusted LLM endpoint"):
+        OpenAICompatiblePlanner(base_url="https://api.openai.com/v1")
+
+
+def test_secret_box_scrubs_and_asserts() -> None:
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, "Super$ecret!99", redact=True)
+    scrubbed = box.scrub_text("Error typing Super$ecret!99 and Super%24ecret%2199")
+    assert "Super$ecret!99" not in scrubbed and "Super%24ecret%2199" not in scrubbed
+    box.assert_no_secrets(scrubbed)
+    with pytest.raises(SecretLeakError):
+        box.assert_no_secrets("leaked Super$ecret!99")
+
+
+def test_totp_rfc6238_vector_and_uri_roundtrip() -> None:
+    secret_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert generate_totp(secret_b32, digits=6, period=30, algorithm="SHA1", timestamp=59) == "287082"
+    cfg = parse_otpauth_uri(f"otpauth://totp/Example:pat@example.com?secret={secret_b32}&issuer=Example")
+    assert (cfg.secret_b32, cfg.issuer, cfg.account_name) == (secret_b32, "Example", "pat@example.com")
+    assert "secret=" + secret_b32 in cfg.to_otpauth_uri()
+
+
+def test_password_generator_respects_site_limit() -> None:
+    pw = generate_strong_password(28)
+    assert len(pw) == 28 and any(c.isupper() for c in pw) and any(c.isdigit() for c in pw)
+    assert len(generate_strong_password(28, max_length=16)) == 16
+    with pytest.raises(ValueError):
+        generate_strong_password(28, max_length=8)
+
+
+# ---------------------------------------------------------------------------
+# Page understanding (pure)
+# ---------------------------------------------------------------------------
+
+
+def _el(ref: str, tag: str, typ: str = "", label: str = "", **kw: Any) -> PageElement:
+    raw = {"tag": tag, "input_type": typ, "label": label, "text": kw.get("text", ""), "name": kw.get("name", "")}
+    raw.update({"form": kw.get("form", -1), "autocomplete": kw.get("autocomplete", ""), "role": ""})
+    raw["placeholder"] = kw.get("placeholder", "")
+    return PageElement(
+        ref=ref,
+        tag=tag,
+        role="",
+        input_type=typ,
+        name=kw.get("name", ""),
+        label=label,
+        placeholder=kw.get("placeholder", ""),
+        text=kw.get("text", ""),
+        href=kw.get("href", ""),
+        kind=kw.get("kind") or element_kind(raw),
+        form=kw.get("form", -1),
+        in_dialog=kw.get("in_dialog", False),
+        in_consent=kw.get("in_consent", False),
+        autocomplete=kw.get("autocomplete", ""),
+        maxlength=kw.get("maxlength", 0),
+        frame=kw.get("frame", ""),
+    )
+
+
+def _snap(*elements: PageElement, url: str = "https://shop.example/", **kw: Any) -> PageSnapshot:
+    return PageSnapshot(
+        url=url,
+        title=kw.get("title", "Shop"),
+        headings=kw.get("headings", ()),
+        alerts=kw.get("alerts", ()),
+        elements=tuple(elements),
+        has_logout=kw.get("has_logout", False),
+        dialog_open=kw.get("dialog_open", False),
+        dialog_text=kw.get("dialog_text", ""),
+    )
+
+
+def test_element_kinds() -> None:
+    assert element_kind({"tag": "input", "input_type": "password"}) == "password"
+    assert element_kind({"tag": "input", "input_type": "email"}) == "username"
+    assert element_kind({"tag": "input", "input_type": "text", "label": "Verification code"}) == "otp"
+    assert element_kind({"tag": "input", "input_type": "text", "label": "Postcode"}) != "otp"
+    assert element_kind({"tag": "input", "input_type": "text", "placeholder": "Search products"}) == "search"
+    assert element_kind({"tag": "button", "input_type": "", "form": 2}) == "submit"
+    assert element_kind({"tag": "button", "input_type": "", "form": -1}) == "button"
+
+
+def test_captcha_detection_ignores_invisible_badge_but_catches_real_challenges() -> None:
+    badge = {
+        "src": "https://www.google.com/recaptcha/api2/anchor?k=x",
+        "w": 256,
+        "h": 60,
+        "visible": True,
+        "badge": True,
+    }
+    widget = {**badge, "w": 304, "h": 78, "badge": False}
+    assert detect_captcha("https://a.example/login", "Login", "This site is protected by reCAPTCHA", [badge]) is None
+    assert detect_captcha("https://a.example/login", "Login", "", [widget]) == "recaptcha"
+    assert (
+        detect_captcha("https://a.example/", "Login", "", ["https://challenges.cloudflare.com/turnstile"])
+        == "turnstile"
+    )
+    assert detect_captcha("https://a.example/", "Just a moment...", "Checking your browser") == "human_gate"
+    # "Access denied" is a wall only on an otherwise empty page.
+    assert detect_captcha("https://a.example/", "Docs", "Access denied to drafts", element_count=60) is None
+    assert detect_captcha("https://a.example/", "Access Denied", "Access Denied", element_count=1) == "human_gate"
+
+
+def test_mfa_detection_needs_a_real_challenge() -> None:
+    otp = _el("e1", "input", "text", "Verification code", autocomplete="one-time-code")
+    assert detect_mfa_challenge("https://a.example/2fa", "Two-factor", ("Enter code",), (), (otp,)) == "otp_prompt"
+    # An account page advertising two-factor is not a challenge.
+    link = _el("e1", "a", text="Enable two-factor authentication")
+    assert detect_mfa_challenge("https://a.example/account", "Account", ("Security",), (), (link,)) is None
+    assert (
+        detect_mfa_challenge("https://a.example/x", "Sign in", (), (), (), ("We sent a code. Check your email.",))
+        == "code_sent"
+    )
+
+
+def test_login_form_found_and_registration_form_refused() -> None:
+    user = _el("e1", "input", "email", "Email", form=0)
+    pw = _el("e2", "input", "password", "Password", form=0, autocomplete="current-password")
+    go = _el("e3", "button", "submit", text="Log in", form=0)
+    form = find_login_form(_snap(user, pw, go))
+    assert form is not None and form.password is pw and form.identifier is user and form.submit is go
+
+    signup = _snap(
+        _el("e1", "input", "text", "First name", form=0),
+        _el("e2", "input", "text", "Last name", form=0),
+        _el("e3", "input", "email", "Email", form=0),
+        _el("e4", "input", "password", "Password", form=0, autocomplete="new-password"),
+        _el("e5", "button", "submit", text="Create account", form=0),
+    )
+    assert find_login_form(signup) is None
+
+    both = _snap(
+        _el("e1", "input", "email", "Email", form=0),
+        _el("e2", "input", "password", "Choose a password", form=0),
+        _el("e3", "button", "submit", text="Sign up", form=0),
+        _el("e4", "input", "email", "Email", form=1),
+        _el("e5", "input", "password", "Password", form=1),
+        _el("e6", "button", "submit", text="Sign in", form=1),
+    )
+    chosen = find_login_form(both)
+    assert chosen is not None and chosen.password.ref == "e5"
+
+
+def test_identifier_first_needs_sign_in_context_and_ignores_newsletter() -> None:
+    email = _el("e1", "input", "email", "Email address", form=0)
+    nxt = _el("e2", "button", "submit", text="Continue", form=0)
+    form = find_login_form(_snap(email, nxt, url="https://a.example/login", title="Sign in"))
+    assert form is not None and form.identifier_first and form.password is None
+
+    newsletter = _snap(
+        _el("e1", "input", "email", "Email for offers", form=0),
+        _el("e2", "button", "submit", text="Subscribe", form=0),
+        url="https://a.example/",
+        title="Shop",
+    )
+    assert find_login_form(newsletter) is None
+
+
+def test_change_form_mapping_is_exact_or_refused() -> None:
+    cur = _el("e1", "input", "password", "Current password", form=0)
+    new = _el("e2", "input", "password", "New password", form=0, maxlength=20)
+    again = _el("e3", "input", "password", "Confirm new password", form=0)
+    save = _el("e4", "button", "submit", text="Update password", form=0)
+    form = find_change_form(_snap(cur, new, again, save))
+    assert form is not None and (form.current, form.new, form.confirm, form.submit) == (cur, new, again, save)
+
+    # WordPress-style (authenticated settings page): no current password box.
+    form = find_change_form(_snap(new, again, save, has_logout=True))
+    assert form is not None and form.current is None and form.new is new and form.confirm is again
+
+    # Unauthenticated/public reset form (no current box and no logout control): refused.
+    assert find_change_form(_snap(new, again, save, has_logout=False)) is None
+
+    # Three completely unlabelled password boxes: refuse positional guessing.
+    u1 = _el("e1", "input", "password", "Password", form=0)
+    u2 = _el("e2", "input", "password", "Password", form=0)
+    u3 = _el("e3", "input", "password", "Password", form=0)
+    assert find_change_form(_snap(u1, u2, u3, save, has_logout=True)) is None
+
+    # Two unlabelled boxes could be current+new or new+confirm: refuse to guess.
+    a = _el("e1", "input", "password", "Password", form=0)
+    b = _el("e2", "input", "password", "Password", form=0)
+    assert find_change_form(_snap(a, b, save, has_logout=True)) is None
+
+    # A lone password box is a login or re-auth prompt, not a change form.
+    assert find_change_form(_snap(_el("e1", "input", "password", "Password", form=0), save, has_logout=True)) is None
+
+
+def test_navigation_candidates_prefer_sign_in_and_never_pick_dangerous_links() -> None:
+    snap = _snap(
+        _el("e1", "a", text="Sign in with Google", href="/oauth/google"),
+        _el("e2", "a", text="Log in", href="/login"),
+        _el("e3", "a", text="Create account", href="/register"),
+    )
+    assert [el.ref for el in login_entry_candidates(snap, set())] == ["e2"]
+
+    account = _snap(
+        _el("e1", "a", text="Forgot your password?", href="/forgot"),
+        _el("e2", "a", text="Delete account", href="/delete"),
+        _el("e3", "a", text="Account settings", href="/settings"),
+        _el("e4", "a", text="Change password", href="/password"),
+        _el("e5", "a", text="Log out", href="/logout"),
+    )
+    assert [el.ref for el in nav_candidates(account, set())] == ["e4", "e3"]
+
+
+def test_rejection_and_totp_text_extraction() -> None:
+    assert find_login_rejection(["Incorrect email or password."], []) == "bad_credentials"
+    assert find_login_rejection(["Your account has been locked."], []) == "lockout"
+    assert find_login_rejection(["Welcome back, Pat"], []) is None
+
+    uri, b32 = extract_totp_from_text("Scan QR", ["otpauth://totp/Site:user?secret=JBSWY3DPEHPK3PXP&issuer=Site"])
+    assert uri is not None and "JBSWY3DPEHPK3PXP" in uri and b32 is None
+    assert extract_totp_from_text("Setup key: JBSW Y3DP EHPK 3PXP")[1] == "JBSWY3DPEHPK3PXP"
+    assert extract_totp_from_text("MAKE SURE THAT YOUR CODE WORK IS DONE")[1] is None
+    assert extract_recovery_codes("self-service well-known sign-in") == ()
+    assert len(extract_recovery_codes("A1B2-C3D4 E5F6-G7H8 J9K1-L2M3 N4P5-Q6R7")) == 4
+
+
+# ---------------------------------------------------------------------------
+# Planner client
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, status: int, payload: Any = None, text: str = "") -> None:
+        self.status_code = status
+        self._payload = payload
+        self.text = text or json.dumps(payload or {})
+
+    def json(self) -> Any:
+        return self._payload
+
+
+class _FakeHttp:
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self.responses = responses
+        self.bodies: list[dict[str, Any]] = []
+
+    def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: float) -> _FakeResponse:  # noqa: A002
+        self.bodies.append(json)
+        return self.responses.pop(0)
+
+
+def _ok(action: dict[str, Any]) -> _FakeResponse:
+    return _FakeResponse(200, {"choices": [{"message": {"content": json.dumps(action)}}]})
+
+
+def test_planner_distinguishes_unavailable_from_bad_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("rotato.llm_client.time.sleep", lambda _s: None)
+    act = parse_action_json('```json\n{"action":"fill_secret","ref":"e2","secret_handle":"NEW_PASSWORD"}\n```')
+    assert act.action == ActionType.FILL_SECRET and act.secret_handle == SecretHandle.NEW_PASSWORD
+
+    rejected = OpenAICompatiblePlanner(api_key="sk-x" * 5, session=_FakeHttp([_FakeResponse(401, text="bad key")]))
+    ok, message = rejected.health()
+    assert not ok and "401" in message
+
+    # A transient 503 is retried; a backend that rejects response_format is retried without it.
+    http = _FakeHttp(
+        [_FakeResponse(503, text="busy"), _FakeResponse(400, text="response_format"), _ok({"action": "wait"})]
+    )
+    flaky = OpenAICompatiblePlanner(api_key="sk-x" * 5, session=http)
+    assert flaky.health()[0]
+    assert "response_format" in http.bodies[0] and "response_format" not in http.bodies[-1]
+
+    down = OpenAICompatiblePlanner(api_key="sk-x" * 5, session=_FakeHttp([_FakeResponse(503, text="busy")] * 3))
+    with pytest.raises(PlannerUnavailable):
+        down.next_action(
+            phase=Phase.LOGIN, goal="g", snapshot=_snap(), history=[], available_handles=[], secret_box=SecretBox()
+        )
+
+
+def test_key_resolution_ignores_placeholder_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key_file = tmp_path / "llm.key"
+    key_file.write_text("sk-real-key-0123456789\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "DEFAULT_KEY_FILES", (key_file,))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("ROTATO_LLM_API_KEY", "...")
+    assert cli.resolve_llm_key(None) == "sk-real-key-0123456789"
+    monkeypatch.setenv("ROTATO_LLM_API_KEY", "sk-from-environment-000")
+    assert cli.resolve_llm_key(None) == "sk-from-environment-000"
+    assert cli.resolve_llm_key(str(key_file)) == "sk-real-key-0123456789"
+
+
+# ---------------------------------------------------------------------------
+# 1Password adapter (mocked onepassword-sdk models)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _SdkField:
+    id: str
+    title: str
+    field_type: str
+    value: str
+    section_id: str | None = None
+
+
+@dataclass
+class _SdkWebsite:
+    url: str
+    label: str = ""
+
+
+@dataclass
+class _SdkItem:
+    id: str
+    vault_id: str
+    title: str
+    websites: list[_SdkWebsite]
+    fields: list[_SdkField]
+    version: int = 1
+
+
+def _clone_sdk_item(item: _SdkItem) -> _SdkItem:
+    return _SdkItem(
+        id=item.id,
+        vault_id=item.vault_id,
+        title=item.title,
+        websites=[_SdkWebsite(w.url, w.label) for w in item.websites],
+        fields=[_SdkField(f.id, f.title, f.field_type, f.value, f.section_id) for f in item.fields],
+        version=item.version,
+    )
+
+
+def test_onepassword_discover_filters_reused_scope_and_mfa(monkeypatch: pytest.MonkeyPatch) -> None:
+    def make_item(iid: str, url: str, password: str, *extra: _SdkField) -> _SdkItem:
+        return _SdkItem(
+            id=iid,
+            vault_id="v1",
+            title=f"Item {iid}",
+            websites=[_SdkWebsite(url)],
+            fields=[_SdkField("password", "password", "Concealed", password), *extra],
+        )
+
+    fake_items = {
+        "i1": make_item("i1", "https://shop-a.example.com/login", "ReusedPass123!"),
+        "i2": make_item("i2", "https://shop-b.example.org/signin", "ReusedPass123!"),
+        "i3": make_item("i3", "https://nas.home.arpa/", "ReusedPass123!"),
+        "i4": make_item(
+            "i4",
+            "https://shop-c.example.net/",
+            "ReusedPass123!",
+            _SdkField("TOTP_1", "one-time password", "Totp", "otpauth://totp/C:u?secret=JBSWY3DPEHPK3PXP"),
+        ),
+        "i5": make_item("i5", "https://unique.example.com/", "TotallyUnique999!"),
+        # A staged, unproven authenticator key must not make the account look MFA-protected.
+        "i6": make_item(
+            "i6",
+            "https://staged.example.com/",
+            "AnotherUnique999!",
+            _SdkField("st_totp", STAGED_TOTP_FIELD_LABEL, "Concealed", "otpauth://totp/S:u?secret=JBSWY3DPEHPK3PXP"),
+        ),
+        # Passkey-protected login must be skipped.
+        "i7": make_item(
+            "i7",
+            "https://passkey.example.com/",
+            "ReusedPass123!",
+            _SdkField("passkey_1", "passkey", "Unsupported", "cred"),
+        ),
+    }
+
+    @dataclass
+    class _Ov:
+        id: str
+        category: str = "Login"
+        state: str = "Active"
+
+    op = OnePasswordAdapter(account_name="acct-test")
+    monkeypatch.setattr(op, "list_vaults", lambda: [VaultRecord("v1", "Personal")])
+    monkeypatch.setattr(op, "list_login_overviews", lambda _vid: [_Ov(k) for k in fake_items])
+    monkeypatch.setattr(op, "get_item", lambda item_id, _vid: _clone_sdk_item(fake_items[item_id]))
+
+    summary = op.discover_reused_logins()
+    assert (summary.skipped_out_of_scope, summary.skipped_has_mfa) == (1, 2)
+    assert [t.item_id for t in summary.targets] == ["i1", "i2", "i5", "i6"]
+    assert [t.item_id for t in op.discover_reused_logins(include_all_in_scope=False).targets] == ["i1", "i2"]
+
+
+def test_onepassword_promotion_keeps_previous_password_and_handles_sdk_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    op = OnePasswordAdapter(account_name="acct-test")
+    stored = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st", STAGED_FIELD_LABEL, "Concealed", "New-Passw0rd-Value!"),
+        ],
+    )
+    written: list[_SdkItem] = []
+
+    def fake_put(item: _SdkItem) -> _SdkItem:
+        nonlocal stored
+        copy = _clone_sdk_item(item)
+        copy.version += 1
+        written.append(copy)
+        stored = copy
+        return copy
+
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored))
+    monkeypatch.setattr(op, "put_item", fake_put)
+    op.promote_staged_password("i1", "v1", "New-Passw0rd-Value!")
+    assert len(written) == 2
+    step1_fields = {f.title: f.value for f in written[0].fields}
+    assert step1_fields["password"] == "New-Passw0rd-Value!"
+    assert step1_fields[PREVIOUS_FIELD_LABEL] == OLD
+    assert step1_fields[STAGED_FIELD_LABEL] == "New-Passw0rd-Value!"  # kept during step 1 until readback passes
+    step2_fields = {f.title: f.value for f in written[1].fields}
+    assert step2_fields["password"] == "New-Passw0rd-Value!"
+    assert STAGED_FIELD_LABEL not in step2_fields
+
+    def fail_vaults() -> list[VaultRecord]:
+        raise OnePasswordError("1Password DesktopAuth request timed out after 90s")
+
+    monkeypatch.setattr(op, "list_vaults", fail_vaults)
+    ok, message = op.health()
+    assert not ok and "timed out" in message and OLD not in message
+
+
+# ---------------------------------------------------------------------------
+# State store
+# ---------------------------------------------------------------------------
+
+
+def _target(item_id: str, domain: str) -> AccountTarget:
+    return AccountTarget(
+        item_id=item_id,
+        vault_id="v1",
+        vault_name="Personal",
+        title=f"Account {domain}",
+        primary_url=f"https://{domain}/login",
+        primary_host=domain,
+        registrable_domain=domain,
+    )
+
+
+def test_state_store_migrates_old_database_and_retries_old_failures_once(tmp_path: Path) -> None:
+    directory = tmp_path / "state"
+    directory.mkdir()
+    conn = sqlite3.connect(directory / "state.sqlite3")
+    conn.executescript(
+        """
+        CREATE TABLE accounts (
+            item_id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, vault_name TEXT NOT NULL, title TEXT NOT NULL,
+            primary_url TEXT NOT NULL, primary_host TEXT NOT NULL, registrable_domain TEXT NOT NULL,
+            state TEXT NOT NULL, phase TEXT, staged_in_vault INTEGER NOT NULL DEFAULT 0,
+            totp_enrolled INTEGER NOT NULL DEFAULT 0, passkey_available INTEGER NOT NULL DEFAULT 0,
+            attempt_count INTEGER NOT NULL DEFAULT 0, last_reason TEXT, updated_at TEXT NOT NULL);
+        """
+    )
+    for item_id, state in (
+        ("failed", "FAILED_NO_CHANGE"),
+        ("captcha", "SKIPPED_CAPTCHA"),
+        ("done", "COMPLETED_PASSWORD_ROTATED"),
+        ("mfa", "SKIPPED_HAS_MFA"),
+        ("recover", "NEEDS_HUMAN_RECOVERY"),
+    ):
+        conn.execute(
+            "INSERT INTO accounts VALUES (?, 'v', 'V', 't', 'https://a.example', 'a.example', 'a.example', ?, "
+            "'LOGIN', 0, 0, 0, 3, 'max_steps_exceeded:LOGIN', '2026-12-14T09:00:00+00:00')",
+            (item_id, state),
+        )
+    conn.commit()
+    conn.close()
+
+    store = StateStore(directory)
+    try:
+        policy = RunPolicy()
+        assert store.needs_processing("failed", policy) == (True, "retry_with_new_engine")
+        assert store.needs_processing("captcha", policy)[0]
+        assert not store.needs_processing("done", policy)[0]
+        assert not store.needs_processing("mfa", policy)[0]
+        assert not store.needs_processing("recover", policy)[0]
+        row = store.get_account_row("failed")
+        assert row["attempt_count"] == 0 and row["engine_version"] == ENGINE_VERSION and row["state"] == "PENDING"
+        # Once this engine has reached a verdict the account is settled.
+        store.update_account("failed", state=AccountState.FAILED_NO_CHANGE, reason="x")
+        assert not store.needs_processing("failed", policy)[0]
+        # Retryable states stop being retried at the attempt limit.
+        store.update_account("captcha", state=AccountState.FAILED_TRANSIENT, reason="x", increment_attempts=True)
+        assert store.needs_processing("captcha", policy)[0]
+        store.update_account("captcha", state=AccountState.FAILED_TRANSIENT, reason="x", increment_attempts=True)
+        assert not store.needs_processing("captcha", policy)[0]
+        assert store.status_summary()["categories"]["attention"] == 1
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Supervisor state machine (no browser: the site flows are scripted)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeSite:
+    """What a website would do, reduced to the answers the supervisor acts on."""
+
+    password: str = OLD
+    login: LoginOutcome = LoginOutcome.ACCEPTED  # outcome when the right password is submitted
+    nav_found: bool = True
+    change: str = "ok"  # ok | noop | corrupt | crash_after_typing | stage_then_refuse
+    confirmed: bool = True
+    verify_override: LoginOutcome | None = None  # e.g. a CAPTCHA that only appears on later sign-ins
+    probe: bool = False
+    probe_public: bool = False  # if True, even an anonymous session sees the probe page (must NOT count as proof)
+    login_error: Exception | None = None
+    submissions: list[str] = field(default_factory=list)
+    sessions: int = 0
+
+
+class FakeFlows:
+    sites: dict[str, FakeSite] = {}
+
+    def __init__(self, *, session: Any, target: AccountTarget, secret_box: SecretBox, **_kw: Any) -> None:
+        self.site = self.sites[target.registrable_domain]
+        self.box = secret_box
+        self.authed = False
+
+    def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
+        site = self.site
+        if site.login_error is not None:
+            raise site.login_error
+        if phase is Phase.VERIFY_LOGIN and site.verify_override is not None:
+            return LoginResult(site.verify_override, "scripted")
+        if site.login not in {LoginOutcome.ACCEPTED, LoginOutcome.ACCEPTED_WEAK}:
+            return LoginResult(site.login, "scripted", submitted=site.login is LoginOutcome.REJECTED)
+        site.submissions.append(handle.value)
+        if self.box.get(handle) == site.password:
+            self.authed = True
+            return LoginResult(site.login, "scripted", submitted=True)
+        return LoginResult(LoginOutcome.REJECTED, "bad_credentials", submitted=True)
+
+    def reach_change_form(self) -> NavResult:
+        return NavResult(self.site.nav_found, "scripted", "https://x.example/security" if self.site.nav_found else "")
+
+    def change_password(self, prepare: Any) -> ChangeResult:
+        site = self.site
+        prepare(0)
+        new = self.box.get(SecretHandle.NEW_PASSWORD)
+        if site.change == "ok":
+            site.password = new
+        elif site.change == "corrupt":
+            site.password = "something-nobody-knows"
+        elif site.change == "crash_after_typing":
+            site.password = new
+            raise RuntimeError(f"browser died while typing {new}")
+        elif site.change == "leak_after_typing":
+            site.password = new
+            raise SecretLeakError("simulated post-stage leak guard")
+        return ChangeResult(
+            True, True, confirmed=site.confirmed, reason="scripted", probe_url="https://x.example/security"
+        )
+
+    def enroll_totp(self, stage: Any) -> TotpResult:
+        return TotpResult(False, False, "not_offered")
+
+    def probe_authenticated(self, url: str) -> bool:
+        if self.site.probe_public:
+            return True
+        return self.authed and self.site.probe
+
+
+class FakeSession:
+    def close(self) -> None:
+        pass
+
+
+class FakeFactory:
+    def __init__(self, sites: dict[str, FakeSite]) -> None:
+        self.sites = sites
+        self.closed = False
+
+    def open_session(self, *, pinned_domain: str, **_kw: Any) -> FakeSession:
+        if pinned_domain in self.sites:
+            self.sites[pinned_domain].sessions += 1
+        return FakeSession()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeModel:
+    def __init__(self, healthy: bool = True) -> None:
+        self.healthy = healthy
+
+    def health(self) -> tuple[bool, str]:
+        return (True, "ok") if self.healthy else (False, "model endpoint rejected the API key (HTTP 401)")
+
+
+def _run(
+    tmp_path: Path,
+    sites: dict[str, FakeSite],
+    *,
+    items: dict[str, dict[str, Any]] | None = None,
+    model: FakeModel | None = None,
+    policy: RunPolicy | None = None,
+    op: Any = None,
+) -> tuple[Any, InMemoryVault, StateStore]:
+    FakeFlows.sites = sites
+    targets = [_target(f"item-{n}", domain) for n, domain in enumerate(sites)]
+    op = op or InMemoryVault(
+        items or {t.item_id: {"username": "pat", "email": "pat@mailbox.test", "password": OLD} for t in targets}
+    )
+    store = StateStore(tmp_path / "state")
+    harness = UpliftHarness(
+        vault=op,
+        state=store,
+        llm=model or FakeModel(),
+        browser_factory=FakeFactory(sites),
+        policy=policy or RunPolicy(),
+        flows_factory=FakeFlows,
+        network_check=lambda: True,
+    )
+    return harness.run_batch(targets), op, store
+
+
+def test_happy_path_stages_before_typing_then_proves_then_promotes(tmp_path: Path) -> None:
+    site = FakeSite()
+    batch, op, store = _run(tmp_path, {"good.example": site})
+    try:
+        assert not batch.halted and batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        item = op.items["item-0"]
+        assert item["password"] == site.password != OLD and item["previous_password"] == OLD
+        assert "staged_password" not in item
+        assert op.ops == [("stage", "item-0"), ("promote", "item-0")]
+        assert site.submissions == ["CURRENT_PASSWORD", "NEW_PASSWORD"]
+
+        audit = (tmp_path / "state" / "audit.jsonl").read_text(encoding="utf-8")
+        dump = "\n".join(sqlite3.connect(tmp_path / "state" / "state.sqlite3").iterdump())
+        for secret in (OLD, site.password, "pat@mailbox.test"):
+            assert secret not in audit and secret not in dump
+    finally:
+        store.close()
+
+
+def test_site_problems_never_stop_a_batch(tmp_path: Path) -> None:
+    """The original failure: three awkward websites in a row used to trip the circuit breaker."""
+    outcomes = [
+        LoginOutcome.CAPTCHA,
+        LoginOutcome.NOT_FOUND,
+        LoginOutcome.UNREACHABLE,
+        LoginOutcome.OFF_DOMAIN,
+        LoginOutcome.MFA,
+        LoginOutcome.UNKNOWN,
+        LoginOutcome.UNSUPPORTED,
+    ]
+    sites = {f"awkward{n}.example": FakeSite(login=outcome) for n, outcome in enumerate(outcomes)}
+    sites["fine.example"] = FakeSite()
+    batch, op, store = _run(tmp_path, sites)
+    try:
+        assert not batch.halted and batch.processed == len(sites)
+        assert [r.state for r in batch.results] == [
+            AccountState.SKIPPED_CAPTCHA,
+            AccountState.SKIPPED_LOGIN_NOT_FOUND,
+            AccountState.SKIPPED_UNREACHABLE,
+            AccountState.SKIPPED_OFF_DOMAIN,
+            AccountState.SKIPPED_MFA_CHALLENGE,
+            AccountState.FAILED_NO_CHANGE,
+            AccountState.SKIPPED_UNSUPPORTED_AUTH,
+            AccountState.COMPLETED_PASSWORD_ROTATED,
+        ]
+        assert all(site.sessions == 1 for name, site in sites.items() if name != "fine.example")
+        assert op.ops == [("stage", "item-7"), ("promote", "item-7")]
+        assert "8 account(s)" in batch.summary
+    finally:
+        store.close()
+
+
+def test_rejected_login_is_one_attempt_and_nothing_is_staged(tmp_path: Path) -> None:
+    site = FakeSite(password="the-site-has-a-different-password")
+    batch, op, store = _run(tmp_path, {"stale.example": site})
+    try:
+        assert batch.results[0].state == AccountState.SKIPPED_LOGIN_REJECTED
+        assert site.submissions == ["CURRENT_PASSWORD"] and site.sessions == 1 and op.ops == []
+    finally:
+        store.close()
+
+
+def test_no_change_form_means_no_staging_and_no_extra_sign_ins(tmp_path: Path) -> None:
+    site = FakeSite(nav_found=False)
+    batch, op, store = _run(tmp_path, {"maze.example": site})
+    try:
+        assert batch.results[0].state == AccountState.FAILED_NO_CHANGE and batch.results[0].signed_in
+        assert site.sessions == 1 and op.ops == []
+    finally:
+        store.close()
+
+
+def test_unchanged_password_clears_stage_only_after_old_one_is_proven(tmp_path: Path) -> None:
+    site = FakeSite(change="noop")
+    batch, op, store = _run(tmp_path, {"liar.example": site})
+    try:
+        assert batch.results[0].state == AccountState.FAILED_NO_CHANGE
+        assert op.items["item-0"]["password"] == OLD and "staged_password" not in op.items["item-0"]
+        assert op.ops == [("stage", "item-0"), ("clear_stage", "item-0")]
+        assert site.submissions == ["CURRENT_PASSWORD", "NEW_PASSWORD", "CURRENT_PASSWORD"]
+    finally:
+        store.close()
+
+
+def test_both_passwords_rejected_keeps_both_and_halts(tmp_path: Path) -> None:
+    sites = {"mangler.example": FakeSite(change="corrupt"), "untouched.example": FakeSite()}
+    batch, op, store = _run(tmp_path, sites)
+    try:
+        assert batch.halted and batch.processed == 1 and batch.halt_reason.startswith("safety:")
+        assert batch.results[0].state == AccountState.NEEDS_HUMAN_RECOVERY
+        assert batch.results[0].failure_class == FailureClass.SAFETY
+        assert op.items["item-0"]["password"] == OLD and op.items["item-0"]["staged_password"]
+        assert sites["untouched.example"].sessions == 0
+        assert not store.needs_processing("item-0", RunPolicy())[0]  # never retried automatically
+    finally:
+        store.close()
+
+
+def test_unprovable_change_keeps_both_passwords_and_only_repeated_cases_halt(tmp_path: Path) -> None:
+    sites = {f"shy{n}.example": FakeSite(verify_override=LoginOutcome.CAPTCHA) for n in range(4)}
+    batch, op, store = _run(tmp_path, sites)
+    try:
+        assert [r.state for r in batch.results] == [AccountState.STAGED_UNVERIFIED] * 3
+        assert batch.halted and batch.halt_reason.startswith("unverified_changes:")
+        for n in range(3):
+            assert op.items[f"item-{n}"]["password"] == OLD and op.items[f"item-{n}"]["staged_password"]
+        assert sites["shy3.example"].sessions == 0
+        assert store.needs_processing("item-0", RunPolicy())[0]  # the next run re-checks it, verify-only
+    finally:
+        store.close()
+
+
+def test_weak_sign_in_evidence_needs_corroboration_before_promotion(tmp_path: Path) -> None:
+    corroborated = FakeSite(login=LoginOutcome.ACCEPTED_WEAK, confirmed=True)
+    private_page = FakeSite(login=LoginOutcome.ACCEPTED_WEAK, confirmed=False, probe=True)
+    bare = FakeSite(login=LoginOutcome.ACCEPTED_WEAK, confirmed=False, probe=False)
+    batch, op, store = _run(tmp_path, {"a.example": corroborated, "b.example": private_page, "c.example": bare})
+    try:
+        assert [r.state for r in batch.results] == [
+            AccountState.COMPLETED_PASSWORD_ROTATED,
+            AccountState.COMPLETED_PASSWORD_ROTATED,
+            AccountState.STAGED_UNVERIFIED,
+        ]
+        assert op.items["item-2"]["password"] == OLD and op.items["item-2"]["staged_password"] == bare.password
+    finally:
+        store.close()
+
+
+def test_crash_after_typing_still_reconciles_and_never_leaks_the_password(tmp_path: Path) -> None:
+    site = FakeSite(change="crash_after_typing")
+    batch, op, store = _run(tmp_path, {"flaky.example": site})
+    try:
+        result = batch.results[0]
+        assert result.state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["password"] == site.password
+        assert site.password not in result.reason
+        assert site.password not in (tmp_path / "state" / "audit.jsonl").read_text(encoding="utf-8")
+    finally:
+        store.close()
+
+
+def test_staged_password_from_an_earlier_run_is_verified_not_retyped(tmp_path: Path) -> None:
+    staged = "Recovered-Staged-Passw0rd!"
+    site = FakeSite(password=staged)
+    items = {"item-0": {"username": "pat", "password": OLD, "staged_password": staged}}
+    batch, op, store = _run(tmp_path, {"resume.example": site}, items=items)
+    try:
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["password"] == staged and op.ops == [("promote", "item-0")]
+        assert site.submissions == ["NEW_PASSWORD"]
+    finally:
+        store.close()
+
+
+def test_preflight_failure_touches_no_account(tmp_path: Path) -> None:
+    site = FakeSite()
+    batch, op, store = _run(tmp_path, {"good.example": site}, model=FakeModel(healthy=False))
+    try:
+        assert batch.halted and batch.processed == 0 and batch.halt_reason.startswith("preflight:")
+        assert "401" in batch.halt_reason and site.sessions == 0
+        assert site.submissions == [] and op.ops == []
+        assert store.get_account_row("item-0")["state"] == "PENDING"
+        assert "no account was touched" in batch.summary
+    finally:
+        store.close()
+
+
+def test_model_outage_mid_run_halts_and_leaves_the_account_retryable(tmp_path: Path) -> None:
+    model = FakeModel()
+    first = FakeSite(login_error=PlannerUnavailable("model endpoint unavailable"))
+    second = FakeSite()
+
+    class DyingFlows(FakeFlows):
+        def login(self, handle: SecretHandle, **kw: Any) -> LoginResult:
+            model.healthy = False  # the endpoint dies while the first account is in flight
+            return super().login(handle, **kw)
+
+    FakeFlows.sites = {"one.example": first, "two.example": second}
+    targets = [_target("item-0", "one.example"), _target("item-1", "two.example")]
+    op = InMemoryVault({t.item_id: {"username": "pat", "password": OLD} for t in targets})
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=model,
+            browser_factory=FakeFactory(FakeFlows.sites),
+            flows_factory=DyingFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch(targets)
+        assert batch.halted and batch.halt_reason.startswith("dependency_down:")
+        assert batch.results[0].state == AccountState.FAILED_TRANSIENT
+        assert batch.results[0].failure_class == FailureClass.SYSTEMIC
+        assert second.submissions == [] and store.needs_processing("item-0", RunPolicy())[0]
+    finally:
+        store.close()
+
+
+def test_vault_write_failure_means_nothing_is_typed(tmp_path: Path) -> None:
+    class BrokenVault(InMemoryVault):
+        def stage_new_password(self, item_id: str, vault_id: str, new_password: str) -> None:
+            raise OnePasswordError("1Password read-back verification failed")
+
+    site = FakeSite()
+    op = BrokenVault({"item-0": {"username": "pat", "password": OLD}})
+    batch, _, store = _run(tmp_path, {"good.example": site}, op=op)
+    try:
+        assert batch.results[0].state == AccountState.FAILED_TRANSIENT
+        assert batch.results[0].failure_class == FailureClass.SYSTEMIC
+        assert site.password == OLD and "staged_password" not in op.items["item-0"]
+    finally:
+        store.close()
+
+
+def test_scope_and_existing_mfa_are_settled_without_a_browser(tmp_path: Path) -> None:
+    sites = {"my.1password.com": FakeSite(), "protected.example": FakeSite()}
+    items = {
+        "item-0": {"username": "pat", "password": OLD},
+        "item-1": {"username": "pat", "password": OLD, "totp_uri": "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"},
+    }
+    batch, _, store = _run(tmp_path, sites, items=items)
+    try:
+        assert [r.state for r in batch.results] == [AccountState.SKIPPED_OUT_OF_SCOPE, AccountState.SKIPPED_HAS_MFA]
+        assert all(site.submissions == [] for site in sites.values())
+    finally:
+        store.close()
+
+
+def test_cli_reports_startup_failure_as_one_result_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = cli.main(["--state-dir", str(tmp_path), "run", "--manifest", str(tmp_path / "missing.json")])
+    out = capsys.readouterr().out.strip().splitlines()
+    assert code == cli.EXIT_CRASH and out[-1].startswith("RESULT ")
+    assert json.loads(out[-1][len("RESULT ") :])["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# Security review regression suite (Blockers 1-14 & Majors 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_blocker1_run_lock_and_staged_password_cas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with acquire_run_lock(tmp_path):
+        with pytest.raises(RunLockError):
+            with acquire_run_lock(tmp_path):
+                pass
+    # Lock is released after context exit.
+    with acquire_run_lock(tmp_path):
+        pass
+
+    op = OnePasswordAdapter(account_name="acct-test")
+    stored = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st", STAGED_FIELD_LABEL, "Concealed", "Password-From-Run-A!"),
+        ],
+    )
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored))
+    monkeypatch.setattr(op, "put_item", lambda item: item)
+    with pytest.raises(OnePasswordError, match="different staged password"):
+        op.stage_new_password("i1", "v1", "Password-From-Run-B!")
+    with pytest.raises(OnePasswordError, match="not the one that was proven"):
+        op.promote_staged_password("i1", "v1", "Password-From-Run-B!")
+    with pytest.raises(OnePasswordError, match="changed while"):
+        op.clear_staged_password("i1", "v1", expected="Password-From-Run-B!")
+
+
+def test_blocker2_contradictory_login_negated_change_and_public_probe(tmp_path: Path) -> None:
+    assert find_change_result(["Password was not updated."], []) == "error"
+    assert find_change_result(["Could not update your password"], []) == "error"
+    assert find_change_result(["Your password has been updated."], []) == "success"
+
+    # A public probe page that anonymous visitors can also load must NOT upgrade ACCEPTED_WEAK.
+    public_probe = FakeSite(login=LoginOutcome.ACCEPTED_WEAK, confirmed=False, probe=True, probe_public=True)
+    batch, op, store = _run(tmp_path, {"pub.example": public_probe})
+    try:
+        assert batch.results[0].state == AccountState.STAGED_UNVERIFIED
+        assert op.items["item-0"]["password"] == OLD and op.items["item-0"]["staged_password"]
+    finally:
+        store.close()
+
+    # Contradictory rejection notice with no login form and a shared-layout logout link must NOT accept.
+    class _ContradictionSession:
+        def __init__(self) -> None:
+            self.snaps = [
+                PageSnapshot(
+                    url="https://shop.example/login",
+                    title="Log in",
+                    headings=("Log in",),
+                    alerts=("Incorrect password",),
+                    elements=(),
+                    has_logout=True,
+                ),
+            ]
+
+        def settle(self, _ms: int = 6000) -> None:
+            pass
+
+        def snapshot(self, _box: SecretBox) -> PageSnapshot:
+            return self.snaps[0]
+
+        def wait(self, _ms: int = 1500) -> None:
+            pass
+
+    flows = SiteFlows(
+        session=_ContradictionSession(),  # type: ignore[arg-type]
+        target=_target("i1", "shop.example"),
+        secret_box=SecretBox(),
+        policy=RunPolicy(login_result_timeout_s=0.05),
+        record=lambda *a, **kw: None,
+    )
+    res = flows._await_login_result(Phase.LOGIN, "https://shop.example/login", (), (), False, None)
+    assert res.outcome is LoginOutcome.UNKNOWN and not res.accepted
+
+
+def test_blocker3_unresolved_new_login_keeps_staged_and_archive_never_deletes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Async lag: new-password login is inconclusive (UNKNOWN), old-password still works -> keep staged!
+    class _LaggingFlows(FakeFlows):
+        def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
+            if phase is Phase.VERIFY_LOGIN and handle is SecretHandle.NEW_PASSWORD:
+                return LoginResult(LoginOutcome.UNKNOWN, "timeout", submitted=True)
+            return super().login(handle, totp=totp, phase=phase)
+
+    site = FakeSite(change="noop")
+    FakeFlows.sites = {"lag.example": site}
+    targets = [_target("item-0", "lag.example")]
+    op = InMemoryVault({"item-0": {"username": "pat", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            flows_factory=_LaggingFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch(targets)
+        assert batch.results[0].state == AccountState.STAGED_UNVERIFIED
+        assert op.items["item-0"].get("staged_password") is not None
+    finally:
+        store.close()
+
+    # Even when clear_staged_password runs, OnePasswordAdapter archives it under UNUSED_FIELD_LABEL.
+    real_op = OnePasswordAdapter(account_name="acct-test")
+    stored = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st", STAGED_FIELD_LABEL, "Concealed", "Typed-Candidate-99!"),
+        ],
+    )
+
+    def fake_put(item: _SdkItem) -> _SdkItem:
+        nonlocal stored
+        stored = _clone_sdk_item(item)
+        return stored
+
+    monkeypatch.setattr(real_op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored))
+    monkeypatch.setattr(real_op, "put_item", fake_put)
+    real_op.clear_staged_password("i1", "v1", expected="Typed-Candidate-99!")
+    fields = {f.title: f.value for f in stored.fields}
+    assert STAGED_FIELD_LABEL not in fields and fields[UNUSED_FIELD_LABEL] == "Typed-Candidate-99!"
+
+
+def test_blocker4_lockout_halts_and_skips_second_submission(tmp_path: Path) -> None:
+    # Lockout on verification after staging must NOT submit CURRENT_PASSWORD, and must halt as SAFETY.
+    site_v = FakeSite(verify_override=LoginOutcome.LOCKOUT)
+    batch_v, op_v, store_v = _run(tmp_path / "v", {"lockv.example": site_v, "after.example": FakeSite()})
+    try:
+        assert batch_v.halted and batch_v.processed == 1
+        assert batch_v.results[0].state == AccountState.NEEDS_HUMAN_RECOVERY
+        assert batch_v.results[0].failure_class == FailureClass.SAFETY
+        assert site_v.submissions == ["CURRENT_PASSWORD"]  # never submitted old password after lockout
+        assert op_v.items["item-0"].get("staged_password")
+    finally:
+        store_v.close()
+
+    # Lockout on initial login marks SKIPPED_LOCKED_OUT and halts batch.
+    site_i = FakeSite(login=LoginOutcome.LOCKOUT)
+    batch_i, _, store_i = _run(tmp_path / "i", {"locki.example": site_i, "next.example": FakeSite()})
+    try:
+        assert batch_i.halted and batch_i.processed == 1 and batch_i.halt_reason.startswith("lockout:")
+        assert batch_i.results[0].state == AccountState.SKIPPED_LOCKED_OUT
+    finally:
+        store_i.close()
+
+
+def test_blocker5_budget_and_manifest_deduplication(tmp_path: Path) -> None:
+    budget = SubmissionBudget(limit=3)
+    assert budget.consume() and budget.consume() and budget.consume() and not budget.consume()
+
+    site = FakeSite()
+    FakeFlows.sites = {"dup.example": site}
+    dup_targets = [_target("item-0", "dup.example"), _target("item-0", "dup.example")]
+    op = InMemoryVault({"item-0": {"username": "pat", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            flows_factory=FakeFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch(dup_targets, resume=False)
+        assert batch.processed == 1
+    finally:
+        store.close()
+
+
+def test_blocker6_live_item_scope_and_private_suffixes(tmp_path: Path) -> None:
+    assert extract_registrable_domain("alice.github.io") == "alice.github.io"
+    assert extract_registrable_domain("shop1.myshopify.com") == "shop1.myshopify.com"
+    assert extract_registrable_domain("sub.example.co.kr") == "example.co.kr"
+    assert not is_navigation_allowed("https://bob.github.io/login", pinned_domain="alice.github.io").allowed
+
+    # Live item now points to a denied domain (password manager) even though manifest still says good.example.
+    site = FakeSite()
+    items = {"item-0": {"username": "pat", "password": OLD, "urls": ["https://vault.bitwarden.com/"]}}
+    batch, _, store = _run(tmp_path, {"good.example": site}, items=items)
+    try:
+        assert batch.results[0].state == AccountState.SKIPPED_OUT_OF_SCOPE
+        assert site.sessions == 0
+    finally:
+        store.close()
+
+
+def test_blocker7_subframe_post_blocked_and_committed_off_domain_detected() -> None:
+    sess = object.__new__(PlaywrightSession)
+    sess._pinned_domain = "shop.example"
+    sess._extra_allowed = ()
+    sess._extra_denied = ()
+    sess._local = None
+    sess._blocked = []
+    sess._dialog_messages = []
+    sess._last_status = 200
+
+    aborted: list[str] = []
+    continued: list[bool] = []
+
+    class _FakeFrame:
+        def __init__(self, parent: Any) -> None:
+            self.parent_frame = parent
+
+    class _FakeReq:
+        def __init__(self, url: str, method: str, parent: Any) -> None:
+            self.url = url
+            self.method = method
+            self.frame = _FakeFrame(parent)
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _FakeRoute:
+        def __init__(self, req: _FakeReq) -> None:
+            self.request = req
+
+        def abort(self, code: str) -> None:
+            aborted.append(code)
+
+        def continue_(self) -> None:
+            continued.append(True)
+
+    # Cross-domain subframe POST is blocked; benign GET iframe is allowed.
+    sess._route_guard(_FakeRoute(_FakeReq("https://evil.example/steal", "POST", parent=object())))
+    assert aborted == ["blockedbyclient"]
+    sess._route_guard(_FakeRoute(_FakeReq("https://cdn.example/widget", "GET", parent=object())))
+    assert continued == [True]
+
+    # Committed off-domain URL sets blocked_navigation and empties elements.
+    snap = sess._build_snapshot(
+        {
+            "url": "https://evil.example/phish",
+            "title": "Phish",
+            "elements": [{"ref": "e1", "tag": "input", "input_type": "password", "label": "Password"}],
+            "bodyText": "",
+        },
+        SecretBox(),
+    )
+    assert snap.blocked_navigation == "evil.example" and snap.elements == ()
+
+
+def test_blocker8_positive_signin_intent_and_frame_scoped_grouping() -> None:
+    # Bare email + password + Continue without any sign-in signal must be refused (could be registration).
+    bare_signup = _snap(
+        _el("e1", "input", "email", "Email", form=0),
+        _el("e2", "input", "password", "Password", form=0),
+        _el("e3", "button", "submit", text="Continue", form=0),
+        url="https://shop.example/welcome",
+        title="Welcome",
+    )
+    assert find_login_form(bare_signup) is None
+
+    # Unowned elements in different frames must never group together.
+    cross_frame = _snap(
+        _el("e1", "input", "email", "Email", form=-1, frame=""),
+        _el("f1e2", "input", "password", "Password", form=-1, frame="f1", autocomplete="current-password"),
+        _el("e3", "button", "submit", text="Log in", form=-1, frame=""),
+        url="https://shop.example/login",
+        title="Log in",
+    )
+    form = find_login_form(cross_frame)
+    assert form is not None and form.password.ref == "f1e2" and form.identifier is None and form.submit is None
+
+
+def test_blocker9_agent_blocks_destructive_dialog_keyboard_and_wrong_password_box() -> None:
+    snap = _snap(
+        _el("e1", "button", text="Confirm", in_dialog=True),
+        _el("e2", "input", "password", "Current password", autocomplete="current-password"),
+        _el("e3", "input", "password", "New password", autocomplete="new-password"),
+        dialog_open=True,
+        dialog_text="Are you sure you want to delete your account permanently?",
+    )
+
+    class _DummySession:
+        def __init__(self) -> None:
+            self.actions: list[str] = []
+
+        def snapshot(self, _box: SecretBox) -> PageSnapshot:
+            return snap
+
+        def click(self, ref: str) -> None:
+            self.actions.append(f"click:{ref}")
+
+        def press_key(self, key: str, ref: str | None = None) -> None:
+            self.actions.append(f"key:{key}:{ref}")
+
+        def fill_secret(self, ref: str, handle: SecretHandle, _box: SecretBox) -> int:
+            self.actions.append(f"fill:{ref}:{handle.value}")
+            return 10
+
+        def wait(self, _ms: int = 1500) -> None:
+            pass
+
+    class _HostilePlanner:
+        def __init__(self) -> None:
+            self.moves = [
+                AgentAction(ActionType.CLICK, ref="e1", reason="click confirm in delete dialog"),
+                AgentAction(ActionType.PRESS_KEY, value="Enter", reason="untargeted enter"),
+                AgentAction(ActionType.FILL_SECRET, ref="e2", secret_handle=SecretHandle.NEW_PASSWORD),
+            ]
+
+        def next_action(self, **_kw: Any) -> AgentAction:
+            return self.moves.pop(0)
+
+    box = SecretBox()
+    box.register(SecretHandle.NEW_PASSWORD, "New-Secret-Pass123!")
+    session = _DummySession()
+    agent = PhaseAgent(session=session, secret_box=box, policy=RunPolicy(), record=lambda *a, **kw: None)  # type: ignore[arg-type]
+    out = agent.run(
+        planner=_HostilePlanner(),  # type: ignore[arg-type]
+        phase=Phase.CHANGE_PASSWORD,
+        goal="test",
+        allowed_handles=(SecretHandle.NEW_PASSWORD,),
+    )
+    assert not out.ok and out.stop == "stuck" and session.actions == []
+
+
+def test_blocker10_and_11_redaction_masking_and_title_scrub(tmp_path: Path) -> None:
+    # Short 3-char username scrubbed case-insensitively at word boundaries, not inside other words.
+    box = SecretBox()
+    box.register(SecretHandle.USERNAME, "Pat", redact=True, ignore_case=True)
+    assert box.scrub_text("Hello PAT, welcome to pattern") == "Hello [REDACTED], welcome to pattern"
+    assert "[CODE]" in mask_codes("Your backup code is 12345678 and key JBSWY3DPEHPK3PXP")
+    assert len(extract_recovery_codes("Recovery codes: 1234 5678, 2345 6789, 3456 7890, 4567 8901")) == 4
+
+    # op stderr sanitising removes quoted values and key=value tokens.
+    sanitized = _safe_op_error('error editing field "SuperSecret123!" password=OtherSecret99')
+    assert "SuperSecret123!" not in sanitized and "OtherSecret99" not in sanitized
+
+    # Email in vault title is scrubbed from SQLite once credentials are read.
+    store = StateStore(tmp_path / "state")
+    try:
+        t = AccountTarget(
+            "i1", "v1", "Personal", "Shop (pat@mailbox.test)", "https://s.example/", "s.example", "s.example"
+        )
+        store.seed_targets([t])
+        b = SecretBox()
+        b.register(SecretHandle.EMAIL, "pat@mailbox.test", redact=True, ignore_case=True)
+        store.scrub_account_metadata("i1", b)
+        assert "pat@mailbox.test" not in store.get_account_row("i1")["title"]
+    finally:
+        store.close()
+
+
+def test_blocker12_13_14_sdk_vault_collisions_totp_guard_and_zero_disk_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    op = OnePasswordAdapter(account_name="acct-test")
+
+    # Blocker 12: custom field titled "password" (different id) must never intercept primary password write.
+    stored = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("custom_pw", "password", "Text", "hint"),
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st", STAGED_FIELD_LABEL, "Concealed", "Brand-New-Pass99!"),
+        ],
+    )
+
+    def fake_put(item: _SdkItem) -> _SdkItem:
+        nonlocal stored
+        stored = _clone_sdk_item(item)
+        return stored
+
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored))
+    monkeypatch.setattr(op, "put_item", fake_put)
+    op.promote_staged_password("i1", "v1", "Brand-New-Pass99!")
+    by_id = {f.id: f.value for f in stored.fields}
+    assert by_id["custom_pw"] == "hint" and by_id["password"] == "Brand-New-Pass99!"
+
+    # Blocker 13: stage_totp refuses replacing a different existing staged TOTP URI.
+    stored.fields.append(
+        _SdkField("st_totp", STAGED_TOTP_FIELD_LABEL, "Concealed", "otpauth://totp/A?secret=JBSWY3DPEHPK3PXP")
+    )
+    with pytest.raises(OnePasswordError, match="different staged TOTP"):
+        op.stage_totp("i1", "v1", "otpauth://totp/A?secret=MFRGGZDFMZTWQ2LK")
+
+
+def test_zero_api_model_guard_and_refusal_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("rotato.llm_client.time.sleep", lambda _s: None)
+    assert is_allowed_zero_api_model("qwen2.5:14b")[0]
+    assert is_allowed_zero_api_model("llama3.3:70b")[0]
+    assert not is_allowed_zero_api_model("api-paid-model")[0]
+    assert not is_allowed_zero_api_model("openai/gpt-4o")[0]
+    with pytest.raises(ValueError, match="paid API-billed model"):
+        OpenAICompatiblePlanner(model="openai/gpt-4o", api_key="sk-x" * 5)
+
+    # Primary refuses with content_filter; FallbackPlanner transparently falls back to secondary local model.
+    refusal_resp = _FakeResponse(200, {"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]})
+    primary = OpenAICompatiblePlanner(model="primary-local", api_key="", session=_FakeHttp([refusal_resp]))
+    with pytest.raises(PlannerRefused):
+        primary.next_action(
+            phase=Phase.LOGIN, goal="g", snapshot=_snap(), history=[], available_handles=[], secret_box=SecretBox()
+        )
+
+    primary_refuse = OpenAICompatiblePlanner(model="primary-local", api_key="", session=_FakeHttp([refusal_resp]))
+    fallback_ok = OpenAICompatiblePlanner(
+        model="fallback-local", api_key="", session=_FakeHttp([_ok({"action": "wait", "reason": "fallback_ok"})])
+    )
+    fb = FallbackPlanner([primary_refuse, fallback_ok])
+    action = fb.next_action(
+        phase=Phase.LOGIN, goal="g", snapshot=_snap(), history=[], available_handles=[], secret_box=SecretBox()
+    )
+    assert action.action == ActionType.WAIT and action.reason == "fallback_ok"
+
+
+def test_archive_non_functional_only_archives_rejected_and_dead_dns(tmp_path: Path) -> None:
+    assert is_archivable_non_functional(AccountState.SKIPPED_LOGIN_REJECTED, "login:bad_credentials")
+    assert is_archivable_non_functional(AccountState.SKIPPED_UNREACHABLE, "login:ERR_NAME_NOT_RESOLVED")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_UNREACHABLE, "login:ERR_HTTP2_PROTOCOL_ERROR")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_CAPTCHA, "login:captcha:human_gate")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_OFF_DOMAIN, "login:redirected_off_domain:x.com")
+    assert not is_archivable_non_functional(AccountState.FAILED_NO_CHANGE, "signed_in_but_not_changed")
+
+    sites = {
+        "stale.example": FakeSite(password="different-password"),
+        "captcha.example": FakeSite(login=LoginOutcome.CAPTCHA),
+    }
+    batch, op, store = _run(tmp_path, sites, policy=RunPolicy(archive_non_functional=True))
+    try:
+        assert batch.results[0].state == AccountState.SKIPPED_LOGIN_REJECTED
+        assert op.items["item-0"].get("archived") is True
+        assert store.get_account_row("item-0")["archived_in_vault"] == 1
+        assert op.items["item-1"].get("archived") is None
+        assert store.archivable_non_functional() == []
+    finally:
+        store.close()
+
+
+def test_majors1_to_5_resume_caps_promotion_marker_totp_pending_rejection_and_leak_safety(tmp_path: Path) -> None:
+    # Major 4: unrelated page errors do not trigger login rejection.
+    assert find_login_rejection(["Invalid promo code"], []) is None
+    assert find_login_rejection(["Something went wrong, please try again."], []) is None
+    assert find_login_rejection(["Incorrect email or password."], []) == "bad_credentials"
+
+    # Major 1: IN_PROGRESS respects max_attempts_per_account; STAGED still reconciles via recovery_attempts.
+    store = StateStore(tmp_path / "m1")
+    try:
+        policy = RunPolicy(max_attempts_per_account=2)
+        store.seed_targets([_target("a", "a.example"), _target("b", "b.example")])
+        store.update_account("a", state=AccountState.IN_PROGRESS, increment_attempts=True)
+        store.update_account("a", state=AccountState.IN_PROGRESS, increment_attempts=True)
+        assert not store.needs_processing("a", policy)[0]
+        store.update_account("b", state=AccountState.STAGED, increment_attempts=True)
+        store.update_account("b", state=AccountState.STAGED, increment_attempts=True)
+        assert store.needs_processing("b", policy) == (True, "reconcile")
+    finally:
+        store.close()
+
+    # Major 2: crash after vault promotion (promotion_pending=1, staged cleared, already_rotated=True) closes cleanly.
+    site = FakeSite()
+    FakeFlows.sites = {"prom.example": site}
+    targets = [_target("item-0", "prom.example")]
+    op = InMemoryVault({"item-0": {"username": "pat", "password": "Already-Promoted-99!", "already_rotated": True}})
+    store2 = StateStore(tmp_path / "m2")
+    try:
+        store2.seed_targets(targets)
+        store2.update_account("item-0", state=AccountState.VERIFYING, promotion_pending=True)
+        harness = UpliftHarness(
+            vault=op,
+            state=store2,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            flows_factory=FakeFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch(targets)
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert site.submissions == [] and op.ops == []
+    finally:
+        store2.close()
+
+    # Major 3: TOTP-only unverified run stays STAGED_UNVERIFIED with totp_pending=1 (not terminal FAILED_NO_CHANGE).
+    site3 = FakeSite(verify_override=LoginOutcome.UNKNOWN)
+    items3 = {
+        "item-0": {
+            "username": "pat",
+            "password": OLD,
+            "staged_totp_uri": "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP",
+        }
+    }
+    batch3, _, store3 = _run(tmp_path / "m3", {"totp.example": site3}, items=items3)
+    try:
+        assert batch3.results[0].state == AccountState.STAGED_UNVERIFIED
+        assert store3.get_account_row("item-0")["totp_pending"] == 1
+        assert any(r["item_id"] == "item-0" for r in store3.status_summary()["needs_attention"])
+    finally:
+        store3.close()
+
+    # Major 5: SecretLeakError after staging preserves staged material AND propagates FailureClass.SAFETY to breaker.
+    site5 = FakeSite(change="leak_after_typing")
+    batch5, op5, store5 = _run(tmp_path / "m5", {"leak.example": site5, "next.example": FakeSite()})
+    try:
+        assert batch5.halted and batch5.processed == 1 and batch5.halt_reason.startswith("secret_leak_guard:")
+        assert batch5.results[0].failure_class == FailureClass.SAFETY
+    finally:
+        store5.close()
+
+
+# ---------------------------------------------------------------------------
+# Real harness + real Chromium + fake websites
+# ---------------------------------------------------------------------------
+
+
+def _browser_available() -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    try:
+        with sync_playwright() as pw:
+            pw.chromium.launch(headless=True).close()
+    except Exception:  # noqa: BLE001 - no browser binary, or a sandbox that cannot start one
+        return False
+    return True
+
+
+@pytest.fixture(scope="module")
+def chromium_ready() -> None:
+    if not _browser_available():
+        pytest.skip("Playwright Chromium is not available here")
+
+
+def _scenario_names() -> list[str]:
+    from rotato.selftest import scenarios
+
+    return [scenario.name for scenario in scenarios()]
+
+
+@pytest.mark.parametrize("name", _scenario_names())
+def test_end_to_end_scenario_in_real_browser(name: str, chromium_ready: None) -> None:
+    from rotato.selftest import ScriptedPlanner, run_scenario, scenarios
+
+    scenario = next(s for s in scenarios() if s.name == name)
+    planner = ScriptedPlanner(scenario.scripted_clicks) if scenario.needs_model else None
+    run = run_scenario(scenario, planner=planner)
+    assert run.ok, f"{name}: {run.problems}"
+
+
+# ---------------------------------------------------------------------------
+# OSS abstractions: VaultAdapter protocol, config.toml, SubprocessCLIPlanner
+# ---------------------------------------------------------------------------
+
+
+def test_vault_adapter_protocol_conformance() -> None:
+    from rotato.vault import VaultAdapter, VaultError
+
+    assert issubclass(OnePasswordError, VaultError)
+    assert isinstance(OnePasswordAdapter(dry_run=True), VaultAdapter)
+    assert isinstance(InMemoryVault({}), VaultAdapter)
+
+
+def test_config_toml_and_env_overlay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from rotato.config import load_config, render_example_config
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        """
+[general]
+state_dir = "~/custom-rotato-state"
+enable_totp = false
+password_length = 24
+
+[scope]
+deny_domains = ["corp.example", "staging.example"]
+
+[llm]
+base_url = "http://127.0.0.1:8080/v1"
+model = "llama3.3:latest"
+fallback_models = ["qwen2.5:14b"]
+trusted_hosts = ["ollama.corp.example"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    for var in (
+        "ROTATO_STATE_DIR",
+        "ROTATO_LLM_URL",
+        "ROTATO_LLM_MODEL",
+        "ROTATO_LLM_FALLBACK_MODELS",
+        "ROTATO_DENY_DOMAINS",
+        "ROTATO_ENABLE_TOTP",
+        "ROTATO_PASSWORD_LENGTH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg = load_config(cfg_path)
+    assert cfg.state_dir == Path.home() / "custom-rotato-state"
+    assert cfg.enable_totp is False
+    assert cfg.password_length == 24
+    assert cfg.deny_domains == ("corp.example", "staging.example")
+    assert cfg.llm_base_url == "http://127.0.0.1:8080/v1"
+    assert cfg.llm_model == "llama3.3:latest"
+    assert cfg.llm_fallback_models == ("qwen2.5:14b",)
+    assert cfg.llm_trusted_hosts == ("ollama.corp.example",)
+
+    monkeypatch.setenv("ROTATO_LLM_MODEL", "mistral-small:latest")
+    monkeypatch.setenv("ROTATO_DENY_DOMAINS", "extra.example")
+    cfg2 = load_config(cfg_path)
+    assert cfg2.llm_model == "mistral-small:latest"
+    assert cfg2.deny_domains == ("corp.example", "staging.example", "extra.example")
+    assert "[llm]" in render_example_config()
+
+
+def test_subprocess_cli_planner_executes_redacted_and_parses_action(tmp_path: Path) -> None:
+    import sys
+
+    from rotato.llm_client import SubprocessCLIPlanner
+
+    dump_file = tmp_path / "stdin.txt"
+    helper = tmp_path / "fake_cli_planner.py"
+    helper.write_text(
+        f"""import json, sys
+from pathlib import Path
+Path({str(dump_file)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"action": "click", "ref": "e1", "reason": "from_cli"}}))
+""",
+        encoding="utf-8",
+    )
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, "SuperSecretPassword!99", redact=True)
+    snap = PageSnapshot(
+        url="https://shop.example/settings",
+        title="Settings for SuperSecretPassword!99",
+        headings=("Security",),
+        alerts=(),
+        elements=(PageElement("e1", "a", "", "", "", "Security", "", "Security", kind="link"),),
+    )
+    planner = SubprocessCLIPlanner([sys.executable, str(helper)])
+    action = planner.next_action(
+        phase=Phase.NAVIGATE_SECURITY,
+        goal="Open security settings",
+        snapshot=snap,
+        history=[],
+        available_handles=[],
+        secret_box=box,
+    )
+    assert action.action == ActionType.CLICK and action.ref == "e1" and action.reason == "from_cli"
+    received = dump_file.read_text(encoding="utf-8")
+    assert "SuperSecretPassword!99" not in received
+
+
+def test_cli_config_init_and_status_with_accounts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg_file = tmp_path / "rotato.toml"
+    assert cli.main(["--config", str(cfg_file), "config-init"]) == cli.EXIT_OK
+    assert cfg_file.is_file() and "[vault]" in cfg_file.read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    state_dir = tmp_path / "state"
+    store = StateStore(state_dir)
+    store.seed_targets([_target("item-1", "shop.example")])
+    store.close()
+    assert cli.main(["--state-dir", str(state_dir), "status", "--with-accounts"]) == cli.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert "summary" in payload and "item-1" in payload["accounts"]

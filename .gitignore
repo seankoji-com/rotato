@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Go TUI binaries
+tui/rotato-tui
+bin/
+
+# Local state & secrets (never commit)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+audit.jsonl
+manifest.json
+progress.json
+.run.lock
+*.key
+.env
+.DS_Store

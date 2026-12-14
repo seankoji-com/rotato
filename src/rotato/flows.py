@@ -1,0 +1,849 @@
+"""Deterministic site flows: sign in, reach the change-password form, change it, prove the result.
+
+Code does the work that has a right answer. A model is consulted only to find the way through an
+unfamiliar page, and even then it cannot type free text, decide that a login succeeded, or submit a
+password more than once.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Callable
+from urllib.parse import urlsplit
+
+from rotato.agent import AgentOutcome, PhaseAgent, Planner, StepRecorder
+from rotato.browser import (
+    ActionFailed,
+    BrowserSession,
+    NavigationBlocked,
+    SecretFillRefused,
+    SiteUnreachable,
+)
+from rotato.classify import (
+    EMAIL_OPTION_RE,
+    LOGIN_TEXT_RE,
+    ChangeForm,
+    LoginForm,
+    consent_dismiss_candidate,
+    find_change_form,
+    find_change_result,
+    find_login_form,
+    find_login_rejection,
+    is_phone_only,
+    login_entry_candidates,
+    mfa_offer_signals,
+    nav_candidates,
+    new_lines,
+    pick_submit,
+)
+from rotato.models import AccountTarget, PageElement, PageSnapshot, Phase, RunPolicy, SecretHandle
+from rotato.redaction import SecretBox
+from rotato.scope import evaluate_url_scope
+from rotato.totp import TotpConfig, generate_totp, normalize_base32_secret, parse_otpauth_uri
+
+LOGIN_PATHS = ("/login", "/signin", "/account/login", "/users/sign_in", "/my-account")
+SECURITY_PATHS = (
+    "/account/security",
+    "/account/password",
+    "/settings/security",
+    "/settings/password",
+    "/account/change-password",
+    "/my-account/edit-account/",
+    "/account/settings",
+    "/profile",
+)
+SETTINGS_PAGE_RE = re.compile(r"security|password|account|settings|profile|two-?factor|2fa", re.I)
+
+
+class AccountTimeout(RuntimeError):
+    """The per-account time budget ran out."""
+
+
+class LoginOutcome(StrEnum):
+    ACCEPTED = "ACCEPTED"  # proven: a signed-in page with a new sign-out control
+    ACCEPTED_WEAK = "ACCEPTED_WEAK"  # the form went away and nothing complained; not proof
+    REJECTED = "REJECTED"  # the site said no
+    LOCKOUT = "LOCKOUT"  # the site reported lockout / too many attempts / disabled account
+    CAPTCHA = "CAPTCHA"
+    MFA = "MFA"
+    OFF_DOMAIN = "OFF_DOMAIN"
+    UNREACHABLE = "UNREACHABLE"
+    NOT_FOUND = "NOT_FOUND"
+    UNSUPPORTED = "UNSUPPORTED"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass
+class SubmissionBudget:
+    """Run-wide per-account cap on credential submissions across all sessions (login, reauth, verify)."""
+
+    limit: int = 3
+    used: int = 0
+
+    def consume(self, _label: str = "") -> bool:
+        if self.used >= self.limit:
+            return False
+        self.used += 1
+        return True
+
+
+_FAILURE_PRIORITY = {
+    LoginOutcome.CAPTCHA: 5,
+    LoginOutcome.UNSUPPORTED: 4,
+    LoginOutcome.OFF_DOMAIN: 3,
+    LoginOutcome.NOT_FOUND: 2,
+    LoginOutcome.UNREACHABLE: 1,
+}
+
+
+@dataclass(frozen=True)
+class LoginResult:
+    outcome: LoginOutcome
+    reason: str = ""
+    submitted: bool = False
+    totp_used: bool = False
+
+    @property
+    def accepted(self) -> bool:
+        return self.outcome in {LoginOutcome.ACCEPTED, LoginOutcome.ACCEPTED_WEAK}
+
+
+@dataclass(frozen=True)
+class NavResult:
+    found: bool
+    reason: str = ""
+    url: str = ""
+    totp_offered: bool = False
+    passkey_offered: bool = False
+    gate: LoginOutcome | None = None
+
+
+@dataclass(frozen=True)
+class ChangeResult:
+    typed: bool  # NEW_PASSWORD may have reached the page, so the account must be reconciled
+    submitted: bool
+    confirmed: bool = False  # the site itself said the password changed
+    reason: str = ""
+    probe_url: str = ""
+    logged_out: bool = False
+
+
+@dataclass(frozen=True)
+class TotpResult:
+    staged: bool
+    claimed: bool
+    reason: str = ""
+    config: TotpConfig | None = None
+
+
+class SiteFlows:
+    """Everything the harness does inside one browser session for one account."""
+
+    def __init__(
+        self,
+        *,
+        session: BrowserSession,
+        target: AccountTarget,
+        secret_box: SecretBox,
+        policy: RunPolicy,
+        record: StepRecorder,
+        planner: Planner | None = None,
+        nav_planner: Planner | None = None,
+        deadline: float | None = None,
+        submission_budget: SubmissionBudget | None = None,
+    ) -> None:
+        self.session = session
+        self.target = target
+        self.box = secret_box
+        self.policy = policy
+        self.record = record
+        self.planner = planner
+        self.nav_planner = nav_planner or planner
+        self.deadline = deadline
+        self.budget = submission_budget or SubmissionBudget(3)
+        self.agent = PhaseAgent(session=session, secret_box=secret_box, policy=policy, record=record)
+        self.landing_url = ""
+        self._loaded_origin = ""
+
+    # -- shared helpers ----------------------------------------------------------
+
+    def _tick(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise AccountTimeout("account_time_budget_exhausted")
+
+    def _look(self, settle_ms: int = 6000) -> PageSnapshot:
+        self._tick()
+        self.session.settle(settle_ms)
+        return self.session.snapshot(self.box)
+
+    def _goto(self, url: str) -> int | LoginResult:
+        """Load a URL; return its HTTP status (0 when unknown) or why it could not be loaded."""
+        self._tick()
+        try:
+            status = self.session.goto(url)
+        except NavigationBlocked as exc:
+            return LoginResult(LoginOutcome.OFF_DOMAIN, self.box.scrub_text(str(exc))[:160])
+        except SiteUnreachable as exc:
+            return LoginResult(LoginOutcome.UNREACHABLE, str(exc)[:80])
+        parts = urlsplit(url)
+        self._loaded_origin = f"{parts.scheme}://{parts.netloc}"
+        return int(status or 0)
+
+    def _gate(self, snapshot: PageSnapshot) -> LoginResult | None:
+        """Conditions no amount of clicking should try to get past."""
+        if snapshot.blocked_navigation:
+            return LoginResult(LoginOutcome.OFF_DOMAIN, f"redirected_off_domain:{snapshot.blocked_navigation}")
+        if snapshot.detected_error_page:
+            return LoginResult(LoginOutcome.UNREACHABLE, f"browser_error_page:{snapshot.detected_error_page}")
+        if snapshot.detected_captcha:
+            return LoginResult(LoginOutcome.CAPTCHA, f"captcha:{snapshot.detected_captcha}")
+        if snapshot.http_status in {403, 429} and len(snapshot.elements) <= 5 and find_login_form(snapshot) is None:
+            return LoginResult(LoginOutcome.CAPTCHA, f"blocked_http_{snapshot.http_status}")
+        return None
+
+    def _agent_gate(self, snapshot: PageSnapshot) -> AgentOutcome | None:
+        gated = self._gate(snapshot)
+        if gated is None:
+            return None
+        code = "CAPTCHA" if gated.outcome is LoginOutcome.CAPTCHA else gated.outcome.value
+        return AgentOutcome(False, "gate", gated.reason, skip_code=code)
+
+    def _click(self, phase: Phase, element: PageElement, why: str) -> bool:
+        try:
+            self.session.click(element.ref)
+        except ActionFailed as exc:
+            self.record(phase.value, "click", "retryable_error", f"{why}: {exc}"[:200], element.ref)
+            return False
+        self.record(phase.value, "click", "ok", f"{why}: {(element.label or element.text)[:60]}", element.ref)
+        return True
+
+    def _fill(self, phase: Phase, element: PageElement, handle: SecretHandle) -> int | None:
+        """Type a secret; return the length now in the field, or None when it could not be typed."""
+        try:
+            typed = self.session.fill_secret(element.ref, handle, self.box)
+        except (ActionFailed, SecretFillRefused) as exc:
+            self.record(phase.value, "fill_secret", "error", f"handle={handle.value} {exc}"[:200], element.ref)
+            return None
+        self.record(phase.value, "fill_secret", "ok", f"handle={handle.value}", element.ref)
+        return typed
+
+    def _submit(
+        self, phase: Phase, submit: PageElement | None, field: PageElement, what: str, *, before_url: str = ""
+    ) -> None:
+        if submit is not None:
+            try:
+                self.session.click(submit.ref)
+                self.record(phase.value, what, "ok", f"clicked:{(submit.label or submit.text)[:40]}", submit.ref)
+                return
+            except ActionFailed:
+                # Before falling back to Enter, confirm the click didn't already trigger navigation/submit.
+                try:
+                    check = self.session.snapshot(self.box)
+                    if before_url and check.url.split("#")[0] != before_url.split("#")[0]:
+                        self.record(phase.value, what, "ok", "navigated_during_click", submit.ref)
+                        return
+                    live_field = check.element(field.ref)
+                    if live_field is None or live_field.value_len == 0:
+                        self.record(phase.value, what, "ok", "field_cleared_during_click", submit.ref)
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+        self.session.press_key("Enter", field.ref)
+        self.record(phase.value, what, "ok", "pressed_enter", field.ref)
+
+    def _dismiss_consent(self, phase: Phase, snapshot: PageSnapshot) -> bool:
+        button = consent_dismiss_candidate(snapshot)
+        if button is None:
+            return False
+        return self._click(phase, button, "cookie_banner")
+
+    def _identifier_handle(self, element: PageElement) -> SecretHandle | None:
+        has_user = self.box.has(SecretHandle.USERNAME)
+        has_email = self.box.has(SecretHandle.EMAIL)
+        desc = element.descriptor
+        wants_email = element.input_type == "email" or (bool(re.search(r"e-?mail", desc)) and "user" not in desc)
+        if wants_email and has_email:
+            return SecretHandle.EMAIL
+        if has_user:
+            return SecretHandle.USERNAME
+        return SecretHandle.EMAIL if has_email else None
+
+    def _wants_phone_we_lack(self, form: LoginForm) -> bool:
+        if form.identifier is None or form.password is not None or not is_phone_only(form.identifier):
+            return False
+        if not self.box.has(SecretHandle.USERNAME):
+            return True
+        return re.fullmatch(r"\+?[\d\s\-()]{6,}", self.box.get(SecretHandle.USERNAME)) is None
+
+    def _candidate_urls(self) -> list[str]:
+        urls: list[str] = []
+        for url in (self.target.primary_url, *self.target.urls):
+            if url and url not in urls and evaluate_url_scope(url, self.policy.extra_denied_domains).allowed:
+                urls.append(url)
+        urls = urls[:3]
+        # Old deep links and login sub-domains die long before the site's front page does.
+        host = self.target.primary_host or self.target.registrable_domain
+        domain = self.target.registrable_domain
+        for root in (f"https://{host}/", f"https://{domain}/", f"https://www.{domain}/"):
+            if root not in urls and root.rstrip("/") not in {u.rstrip("/") for u in urls}:
+                urls.append(root)
+        return urls
+
+    # -- sign-in -----------------------------------------------------------------
+
+    def locate_login(self, phase: Phase = Phase.LOGIN) -> tuple[PageSnapshot, LoginForm] | LoginResult:
+        """Find the sign-in form without typing anything."""
+        tried: set[str] = set()
+        worst: LoginResult | None = None
+        dead_hosts: set[str] = set()
+        loaded_any = ""
+
+        def note(result: LoginResult) -> None:
+            nonlocal worst
+            if worst is None or _FAILURE_PRIORITY.get(result.outcome, 0) > _FAILURE_PRIORITY.get(worst.outcome, 0):
+                worst = result
+
+        for url in self._candidate_urls():
+            host = urlsplit(url).netloc
+            if host in dead_hosts:
+                continue
+            nav = self._goto(url)
+            if isinstance(nav, LoginResult):
+                note(nav)
+                if nav.outcome is LoginOutcome.UNREACHABLE:
+                    dead_hosts.add(host)
+                continue
+            loaded_any = url
+            consent_tried = False
+            walls_waited = 0
+            for _hop in range(self.policy.max_login_nav_clicks + 3):
+                snapshot = self._look()
+                gated = self._gate(snapshot)
+                if gated is not None:
+                    if gated.outcome is LoginOutcome.CAPTCHA and "human_gate" in gated.reason and walls_waited < 2:
+                        walls_waited += 1  # "Just a moment..." interstitials often clear by themselves
+                        self.session.wait(3000)
+                        continue
+                    note(gated)
+                    break
+                form = find_login_form(snapshot)
+                if form is not None and self._wants_phone_we_lack(form):
+                    # "Enter your phone number": look for the email/password alternative before giving up.
+                    options = [
+                        c
+                        for c in login_entry_candidates(snapshot, tried)
+                        if EMAIL_OPTION_RE.search(c.descriptor) or re.fullmatch(r"(with )?e-?mail.*", c.descriptor)
+                    ]
+                    if not options:
+                        note(LoginResult(LoginOutcome.UNSUPPORTED, "sign_in_asks_for_a_phone_number"))
+                        break
+                    tried.add(options[0].signature)
+                    self._click(phase, options[0], "use_email_instead")
+                    continue
+                if form is not None:
+                    self.record(
+                        phase.value, "login_form", "found", "identifier_first" if form.identifier_first else "password"
+                    )
+                    return snapshot, form
+                if not consent_tried:
+                    consent_tried = True
+                    if self._dismiss_consent(phase, snapshot):
+                        continue
+                candidates = login_entry_candidates(snapshot, tried)
+                if not candidates or len(tried) >= self.policy.max_login_nav_clicks + 1:
+                    note(LoginResult(LoginOutcome.NOT_FOUND, "no_sign_in_form_or_link"))
+                    break
+                tried.add(candidates[0].signature)
+                self._click(phase, candidates[0], "login_entry")
+            if worst is not None and worst.outcome in {LoginOutcome.CAPTCHA, LoginOutcome.OFF_DOMAIN}:
+                return worst
+
+        if loaded_any:
+            origin = self._loaded_origin
+            for path in LOGIN_PATHS:
+                nav = self._goto(origin + path)
+                if isinstance(nav, LoginResult) or nav >= 400:
+                    continue
+                snapshot = self._look()
+                if self._gate(snapshot) is not None:
+                    continue
+                form = find_login_form(snapshot)
+                if form is not None:
+                    self.record(phase.value, "login_form", "found", f"known_path:{path}")
+                    return snapshot, form
+
+            if self.nav_planner is not None and not isinstance(self._goto(loaded_any), LoginResult):
+                outcome = self.agent.run(
+                    planner=self.nav_planner,
+                    phase=Phase.LOGIN,
+                    goal=(
+                        "Reach this site's sign-in form (an email/username box or a password box). "
+                        "Only navigate; the harness types the credentials itself."
+                    ),
+                    done_check=lambda s: find_login_form(s) is not None,
+                    gate=self._agent_gate,
+                    max_steps=8,
+                )
+                if outcome.ok:
+                    snapshot = self._look(2500)
+                    form = find_login_form(snapshot)
+                    if form is not None:
+                        self.record(phase.value, "login_form", "found", "model_navigation")
+                        return snapshot, form
+                elif outcome.skip_code == "CAPTCHA":
+                    note(LoginResult(LoginOutcome.CAPTCHA, outcome.reason[:120]))
+                elif outcome.skip_code == "UNSUPPORTED_AUTH":
+                    note(LoginResult(LoginOutcome.UNSUPPORTED, outcome.reason[:120]))
+                elif outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
+                    note(LoginResult(LoginOutcome.OFF_DOMAIN, outcome.reason[:120]))
+        return worst or LoginResult(LoginOutcome.NOT_FOUND, "no_sign_in_form_found")
+
+    def login(
+        self,
+        password_handle: SecretHandle,
+        *,
+        totp: TotpConfig | None = None,
+        phase: Phase = Phase.LOGIN,
+    ) -> LoginResult:
+        """Sign in with exactly one password submission and classify what the site answered."""
+        located = self.locate_login(phase)
+        if isinstance(located, LoginResult):
+            return located
+        snapshot, form = located
+        before_lines = snapshot.text_lines
+        before_notices = snapshot.alerts
+
+        if form.identifier is not None:
+            handle = self._identifier_handle(form.identifier)
+            if handle is None:
+                return LoginResult(LoginOutcome.UNSUPPORTED, "no_username_or_email_in_vault")
+            if self._fill(phase, form.identifier, handle) is None:
+                return LoginResult(LoginOutcome.UNKNOWN, "username_field_refused_input")
+
+        if form.identifier_first:
+            assert form.identifier is not None
+            self._submit(phase, form.submit, form.identifier, "submit_identifier", before_url=snapshot.url)
+            step = self._await_password_step(phase, before_lines, before_notices)
+            if isinstance(step, LoginResult):
+                return step
+
+        # Re-read the page: the password box may have only just appeared, and a challenge may be waiting.
+        snapshot = self._look(2500)
+        gated = self._gate(snapshot)
+        if gated is not None:
+            return gated
+        form = find_login_form(snapshot)
+        if form is None or form.password is None:
+            return LoginResult(LoginOutcome.UNKNOWN, "password_field_not_available")
+        if not self.budget.consume("login"):
+            self.record(phase.value, "submit_login", "refused", "submission_budget_exhausted")
+            return LoginResult(LoginOutcome.UNKNOWN, "submission_budget_exhausted")
+        before_url = snapshot.url
+        before_has_logout = snapshot.has_logout
+        before_lines = snapshot.text_lines
+        before_notices = snapshot.alerts
+        typed = self._fill(phase, form.password, password_handle)
+        if typed is None:
+            return LoginResult(LoginOutcome.UNKNOWN, "password_field_refused_input")
+        if typed != len(self.box.get(password_handle)):
+            return LoginResult(LoginOutcome.UNKNOWN, "site_shortened_the_password_field")
+        # Guard against forms that auto-submit on password input/blur while leaving a submit button briefly visible.
+        self.session.wait(250)
+        after_fill = self.session.snapshot(self.box)
+        pw_after = after_fill.element(form.password.ref)
+        auto_submitted = (
+            after_fill.url.split("#")[0] != before_url.split("#")[0]
+            or find_login_form(after_fill) is None
+            or pw_after is None
+            or pw_after.value_len == 0
+        )
+        if auto_submitted:
+            self.record(phase.value, "submit_login", "ok", "auto_submitted_on_input", form.password.ref)
+        else:
+            self._submit(phase, form.submit, form.password, "submit_login", before_url=before_url)
+        return self._await_login_result(phase, before_url, before_lines, before_notices, before_has_logout, totp)
+
+    def _await_password_step(
+        self, phase: Phase, before_lines: tuple[str, ...], before_notices: tuple[str, ...]
+    ) -> None | LoginResult:
+        deadline = time.monotonic() + 10
+        while True:
+            snapshot = self._look(2500)
+            gated = self._gate(snapshot)
+            if gated is not None:
+                return gated
+            form = find_login_form(snapshot)
+            if form is not None and form.password is not None:
+                return None
+            rejection = find_login_rejection(
+                new_lines(before_lines, snapshot.text_lines), new_lines(before_notices, snapshot.alerts)
+            )
+            if rejection == "lockout":
+                return LoginResult(LoginOutcome.LOCKOUT, "identifier_step:lockout")
+            if rejection:
+                return LoginResult(LoginOutcome.REJECTED, f"identifier_step:{rejection}")
+            if snapshot.detected_mfa_challenge:
+                return LoginResult(LoginOutcome.MFA, f"passwordless_or_code_login:{snapshot.detected_mfa_challenge}")
+            if time.monotonic() > deadline:
+                return LoginResult(LoginOutcome.UNKNOWN, "no_password_step_after_identifier")
+            self.session.wait(600)
+
+    def _await_login_result(
+        self,
+        phase: Phase,
+        before_url: str,
+        before_lines: tuple[str, ...],
+        before_notices: tuple[str, ...],
+        before_has_logout: bool,
+        totp: TotpConfig | None,
+    ) -> LoginResult:
+        deadline = time.monotonic() + self.policy.login_result_timeout_s
+        totp_used = False
+        weak_polls = 0
+        last_reason = "no_response_after_submit"
+        while True:
+            snapshot = self._look(2500)
+            if snapshot.blocked_navigation:
+                return LoginResult(
+                    LoginOutcome.OFF_DOMAIN, f"post_login_redirect:{snapshot.blocked_navigation}", submitted=True
+                )
+            if snapshot.detected_error_page:
+                return LoginResult(LoginOutcome.UNKNOWN, "browser_error_page_after_submit", submitted=True)
+            if snapshot.detected_captcha:
+                return LoginResult(
+                    LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.detected_captcha}", submitted=True
+                )
+            fresh_lines = new_lines(before_lines, snapshot.text_lines)
+            fresh_notices = new_lines(before_notices, snapshot.alerts)
+            form = find_login_form(snapshot)
+            rejection = find_login_rejection(fresh_lines, fresh_notices)
+            if rejection == "lockout":
+                return LoginResult(LoginOutcome.LOCKOUT, "lockout", submitted=True, totp_used=totp_used)
+            if snapshot.detected_mfa_challenge and not (snapshot.has_logout and not before_has_logout):
+                if totp is not None and not totp_used and self._answer_totp(phase, snapshot, totp):
+                    totp_used = True
+                    before_lines, before_notices = snapshot.text_lines, snapshot.alerts
+                    continue
+                reason = "totp_code_not_accepted" if totp_used else f"mfa:{snapshot.detected_mfa_challenge}"
+                return LoginResult(LoginOutcome.MFA, reason, submitted=True, totp_used=totp_used)
+            if form is not None:
+                if rejection:
+                    return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
+                last_reason = "sign_in_form_still_showing"
+                weak_polls = 0
+            elif rejection:
+                # Contradictory evidence (rejection notice present while login form is absent): never accept.
+                last_reason = f"contradictory_rejection_without_form:{rejection}"
+                weak_polls = 0
+            else:
+                if snapshot.has_logout and not before_has_logout:
+                    self.landing_url = snapshot.url
+                    return LoginResult(LoginOutcome.ACCEPTED, "signed_in_page_with_sign_out", True, totp_used)
+                url_changed = snapshot.url.split("#")[0] != before_url.split("#")[0]
+                sign_in_link = any(
+                    el.kind in {"link", "button"} and len(el.descriptor) <= 40 and LOGIN_TEXT_RE.search(el.descriptor)
+                    for el in snapshot.elements
+                )
+                has_password_box = any(el.kind == "password" and not el.disabled for el in snapshot.elements)
+                if not has_password_box and (url_changed or not sign_in_link):
+                    weak_polls += 1
+                    if weak_polls >= 2:
+                        self.landing_url = snapshot.url
+                        return LoginResult(LoginOutcome.ACCEPTED_WEAK, "form_gone_no_complaint", True, totp_used)
+                last_reason = "no_sign_in_form_but_no_proof"
+            if time.monotonic() > deadline:
+                return LoginResult(LoginOutcome.UNKNOWN, last_reason, submitted=True, totp_used=totp_used)
+            self.session.wait(700)
+
+    def _answer_totp(self, phase: Phase, snapshot: PageSnapshot, totp: TotpConfig) -> bool:
+        field = next((el for el in snapshot.elements if el.kind == "otp" and not el.disabled), None)
+        if field is None:
+            inputs = [el for el in snapshot.elements if el.kind in {"text", "username"} and not el.disabled]
+            field = inputs[0] if len(inputs) == 1 else None
+        if field is None:
+            return False
+        code = generate_totp(totp.secret_b32, digits=totp.digits, period=totp.period, algorithm=totp.algorithm)
+        self.box.register(SecretHandle.TOTP_CODE, code, redact=True)
+        typed = self._fill(phase, field, SecretHandle.TOTP_CODE)
+        if typed != len(code):
+            return False
+        order = {el.ref: idx for idx, el in enumerate(snapshot.elements)}
+        members = [el for el in snapshot.elements if el.form == field.form and el.in_dialog == field.in_dialog]
+        self._submit(phase, pick_submit(members, order, after=field), field, "submit_totp_code")
+        return True
+
+    # -- reaching and using the change-password form ------------------------------
+
+    def reach_change_form(self) -> NavResult:
+        phase = Phase.NAVIGATE_SECURITY
+        tried: set[str] = set()
+        totp_offered = False
+        passkey_offered = False
+        start_url = ""
+
+        def observe(snapshot: PageSnapshot) -> ChangeForm | None:
+            nonlocal totp_offered, passkey_offered
+            if SETTINGS_PAGE_RE.search(snapshot.url) or any(SETTINGS_PAGE_RE.search(h) for h in snapshot.headings):
+                totp, passkey = mfa_offer_signals(snapshot)
+                totp_offered = totp_offered or totp
+                passkey_offered = passkey_offered or passkey
+            return find_change_form(snapshot)
+
+        def result(found: bool, reason: str, url: str = "", gate: LoginOutcome | None = None) -> NavResult:
+            return NavResult(found, reason, url, totp_offered, passkey_offered, gate)
+
+        for hop in range(self.policy.max_nav_hops + 1):
+            snapshot = self._look()
+            start_url = start_url or snapshot.url
+            gated = self._gate(snapshot)
+            if gated is not None:
+                return result(False, gated.reason, gate=gated.outcome)
+            if observe(snapshot) is not None:
+                self.record(phase.value, "change_form", "found", f"hops={hop}")
+                return result(True, "change_form_found", snapshot.url)
+            login_form = find_login_form(snapshot)
+            if login_form is not None and login_form.password is not None and not snapshot.has_logout:
+                return result(False, "session_not_signed_in")
+            candidates = nav_candidates(snapshot, tried)
+            if not candidates:
+                break
+            tried.add(candidates[0].signature)
+            self._click(phase, candidates[0], "towards_password_settings")
+
+        origin = self._loaded_origin
+        if origin:
+            for path in SECURITY_PATHS:
+                nav = self._goto(origin + path)
+                if isinstance(nav, LoginResult) or nav >= 400:
+                    continue
+                snapshot = self._look()
+                if self._gate(snapshot) is not None:
+                    continue
+                if observe(snapshot) is not None:
+                    self.record(phase.value, "change_form", "found", f"known_path:{path}")
+                    return result(True, "change_form_found", snapshot.url)
+                strong = nav_candidates(snapshot, tried, min_score=8)
+                if strong:
+                    tried.add(strong[0].signature)
+                    if self._click(phase, strong[0], "towards_password_settings"):
+                        snapshot = self._look()
+                        if observe(snapshot) is not None:
+                            self.record(phase.value, "change_form", "found", f"known_path:{path}+1")
+                            return result(True, "change_form_found", snapshot.url)
+
+        if self.nav_planner is not None:
+            back_to = self.landing_url or start_url
+            if back_to and isinstance(self._goto(back_to), LoginResult):
+                return result(False, "could_not_return_to_account_home")
+
+            def before_nav_secret(handle: SecretHandle, _page: PageSnapshot, _ref: str) -> None:
+                if handle is SecretHandle.CURRENT_PASSWORD and not self.budget.consume("reauth_nav"):
+                    raise SecretFillRefused("submission_budget_exhausted")
+
+            outcome = self.agent.run(
+                planner=self.nav_planner,
+                phase=phase,
+                goal=(
+                    "You are signed in. Reach the page or dialog whose form changes this account's password "
+                    "(usually under Account, Profile, Settings or Security). Report totp_available and "
+                    "passkey_available if you see those options."
+                ),
+                allowed_handles=(SecretHandle.CURRENT_PASSWORD,),
+                done_check=lambda s: find_change_form(s) is not None,
+                gate=self._agent_gate,
+                before_secret_fill=before_nav_secret,
+                fill_caps={SecretHandle.CURRENT_PASSWORD: 1},
+            )
+            totp_offered = totp_offered or outcome.totp_available
+            passkey_offered = passkey_offered or outcome.passkey_available
+            if outcome.ok:
+                snapshot = self._look(2500)
+                if observe(snapshot) is not None:
+                    return result(True, "change_form_found_by_model", snapshot.url)
+            if outcome.skip_code == "CAPTCHA":
+                return result(False, outcome.reason[:120], gate=LoginOutcome.CAPTCHA)
+            if outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
+                return result(False, outcome.reason[:120], gate=LoginOutcome.OFF_DOMAIN)
+            if outcome.skip_code == LoginOutcome.UNREACHABLE.value:
+                return result(False, outcome.reason[:120], gate=LoginOutcome.UNREACHABLE)
+            return result(False, f"change_form_not_found:{outcome.reason[:80]}")
+        return result(False, "change_form_not_found")
+
+    def change_password(self, prepare_new_password: Callable[[int], None]) -> ChangeResult:
+        """Fill and submit the change-password form.
+
+        `prepare_new_password(max_length)` generates the new password and stages it in the vault. It is
+        called exactly once, immediately before the first keystroke of the new password, so nothing is
+        ever typed into a site that is not already safely stored.
+        """
+        phase = Phase.CHANGE_PASSWORD
+        snapshot = self._look(2500)
+        form = find_change_form(snapshot)
+        probe_url = snapshot.url
+        if form is None:
+            return self._assisted_change(prepare_new_password, snapshot)
+
+        if form.current is not None and self._fill(phase, form.current, SecretHandle.CURRENT_PASSWORD) is None:
+            return ChangeResult(False, False, reason="current_password_field_refused_input", probe_url=probe_url)
+        limits = [el.maxlength for el in (form.new, form.confirm) if el is not None and el.maxlength > 0]
+        try:
+            prepare_new_password(min(limits) if limits else 0)
+        except SecretFillRefused as exc:  # e.g. the site caps passwords below a safe length
+            self.record(phase.value, "stage_new_password", "refused", str(exc)[:120])
+            return ChangeResult(False, False, reason=str(exc)[:120], probe_url=probe_url)
+        expected = len(self.box.get(SecretHandle.NEW_PASSWORD))
+        for field in (form.new, form.confirm):
+            if field is None:
+                continue
+            typed = self._fill(phase, field, SecretHandle.NEW_PASSWORD)
+            if typed != expected:
+                # Refused or shortened: do not submit. Reconciliation will show the old password still works.
+                return ChangeResult(True, False, reason="new_password_not_accepted_by_field", probe_url=probe_url)
+        self._submit(phase, form.submit, form.confirm or form.new, "submit_change_password")
+        return self._watch_change_result(snapshot, probe_url)
+
+    def _assisted_change(self, prepare_new_password: Callable[[int], None], snapshot: PageSnapshot) -> ChangeResult:
+        phase = Phase.CHANGE_PASSWORD
+        probe_url = snapshot.url
+        if self.planner is None:
+            return ChangeResult(False, False, reason="change_form_fields_ambiguous_and_no_model", probe_url=probe_url)
+        typed = False
+
+        def before_fill(handle: SecretHandle, page: PageSnapshot, ref: str) -> None:
+            nonlocal typed
+            if handle is not SecretHandle.NEW_PASSWORD:
+                return
+            if not self.box.has(SecretHandle.NEW_PASSWORD):
+                element = page.element(ref)
+                prepare_new_password(element.maxlength if element else 0)
+            typed = True
+
+        outcome = self.agent.run(
+            planner=self.planner,
+            phase=phase,
+            goal=(
+                "Fill the change-password form: CURRENT_PASSWORD in the current/old password box, "
+                "NEW_PASSWORD in the new password box and again in the confirm box. Submit it once."
+            ),
+            allowed_handles=(SecretHandle.CURRENT_PASSWORD, SecretHandle.NEW_PASSWORD),
+            gate=self._agent_gate,
+            before_secret_fill=before_fill,
+            handle_ready=lambda h: h is SecretHandle.NEW_PASSWORD or self.box.has(h),
+            fill_caps={SecretHandle.CURRENT_PASSWORD: 1, SecretHandle.NEW_PASSWORD: 2},
+            stop_after_password_actions=1,
+            max_steps=8,
+        )
+        if not typed:
+            return ChangeResult(
+                False, False, reason=f"new_password_never_typed:{outcome.reason[:80]}", probe_url=probe_url
+            )
+        if outcome.stop != "submitted" and not outcome.ok:
+            return ChangeResult(
+                True, False, reason=f"assisted_change_incomplete:{outcome.reason[:80]}", probe_url=probe_url
+            )
+        return self._watch_change_result(snapshot, probe_url)
+
+    def _watch_change_result(self, before: PageSnapshot, probe_url: str) -> ChangeResult:
+        deadline = time.monotonic() + 10
+        reason = "submitted_site_gave_no_message"
+        while True:
+            snapshot = self._look(2500)
+            if snapshot.blocked_navigation or snapshot.detected_error_page:
+                reason = "page_error_after_submit"
+                break
+            verdict = find_change_result(
+                new_lines(before.text_lines, snapshot.text_lines), new_lines(before.alerts, snapshot.alerts)
+            )
+            if verdict == "success":
+                return ChangeResult(True, True, confirmed=True, reason="site_confirmed_change", probe_url=probe_url)
+            if verdict == "error":
+                reason = "site_reported_an_error"
+                break
+            login_form = find_login_form(snapshot)
+            if login_form is not None and login_form.password is not None and find_change_form(snapshot) is None:
+                return ChangeResult(True, True, reason="signed_out_after_submit", probe_url=probe_url, logged_out=True)
+            if time.monotonic() > deadline:
+                break
+            self.session.wait(600)
+        return ChangeResult(True, True, reason=reason, probe_url=probe_url)
+
+    def enroll_totp(self, stage_totp: Callable[[TotpConfig, tuple[str, ...]], None]) -> TotpResult:
+        """Opportunistic authenticator-app enrolment. The setup key is saved before any code is submitted."""
+        if self.planner is None:
+            return TotpResult(False, False, "model_assistance_disabled")
+        captured: dict[str, TotpConfig] = {}
+        code_submitted = False
+
+        def on_extract(page: PageSnapshot) -> str:
+            if code_submitted:
+                return "refused: a verification code was already submitted for the staged key"
+            if page.detected_totp_uri:
+                config = parse_otpauth_uri(page.detected_totp_uri)
+            elif page.detected_totp_secret:
+                config = TotpConfig(
+                    secret_b32=normalize_base32_secret(page.detected_totp_secret),
+                    issuer=self.target.registrable_domain,
+                    account_name=self.target.title,
+                )
+            else:
+                return "not_found: open the authenticator app setup so the setup key is shown as text"
+            if "config" in captured and captured["config"].secret_b32 != config.secret_b32:
+                return "refused: a different setup key is already staged for this account"
+            self.box.add_sensitive(config.secret_b32)
+            stage_totp(config, page.detected_recovery_codes)
+            captured["config"] = config
+            return "ok: TOTP_CODE is ready"
+
+        def before_fill(handle: SecretHandle, _page: PageSnapshot, _ref: str) -> None:
+            nonlocal code_submitted
+            if handle is SecretHandle.CURRENT_PASSWORD:
+                if not self.budget.consume("reauth_totp"):
+                    raise SecretFillRefused("submission_budget_exhausted")
+            if handle is SecretHandle.TOTP_CODE:
+                config = captured["config"]
+                code = generate_totp(
+                    config.secret_b32, digits=config.digits, period=config.period, algorithm=config.algorithm
+                )
+                self.box.register(SecretHandle.TOTP_CODE, code, redact=True)
+                code_submitted = True
+
+        outcome = self.agent.run(
+            planner=self.planner,
+            phase=Phase.ENROLL_TOTP,
+            goal=(
+                "Turn on two-factor authentication with an authenticator app. Open its setup, reply "
+                "extract_totp when the setup key is visible, fill TOTP_CODE in the verification box, "
+                "submit, and reply phase_done when the site confirms it is on. Do not choose SMS or email."
+            ),
+            allowed_handles=(SecretHandle.CURRENT_PASSWORD, SecretHandle.TOTP_CODE),
+            gate=self._agent_gate,
+            before_secret_fill=before_fill,
+            on_extract_totp=on_extract,
+            handle_ready=lambda h: ("config" in captured) if h is SecretHandle.TOTP_CODE else self.box.has(h),
+            fill_caps={SecretHandle.CURRENT_PASSWORD: 1, SecretHandle.TOTP_CODE: 2},
+        )
+        config = captured.get("config")
+        if config is not None:
+            # Recovery codes are usually shown only after two-factor is switched on. Save them too.
+            try:
+                after = self._look(2500)
+                if after.detected_recovery_codes:
+                    stage_totp(config, after.detected_recovery_codes)
+            except (ActionFailed, AccountTimeout):
+                pass
+        return TotpResult(config is not None, outcome.ok, outcome.reason[:120], config)
+
+    def probe_authenticated(self, url: str) -> bool:
+        """Load a page that only a signed-in user can use and check it really is that page."""
+        nav = self._goto(url)
+        if isinstance(nav, LoginResult) or nav >= 400:
+            return False
+        snapshot = self._look()
+        if self._gate(snapshot) is not None:
+            return False
+        if find_change_form(snapshot) is not None:
+            return True
+        return snapshot.has_logout and find_login_form(snapshot) is None

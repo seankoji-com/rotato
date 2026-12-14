@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rotato"
+version = "0.1.0"
+description = "Deterministic, zero-lockout credential rotation and TOTP enrollment harness with a Charm v2 Go TUI"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+  { name = "Rotato Contributors" },
+]
+keywords = ["security", "password-rotation", "totp", "1password", "playwright", "tui", "credential-hygiene"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+]
+dependencies = [
+  "playwright>=1.49",
+  "requests>=2.32",
+]
+
+[project.optional-dependencies]
+onepassword = [
+  "onepassword-sdk>=0.3",
+]
+dev = [
+  "pytest>=8.3",
+  "ruff>=0.9",
+]
+
+[project.scripts]
+rotato = "rotato.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/seankoji-com/rotato"
+Repository = "https://github.com/seankoji-com/rotato"
+Issues = "https://github.com/seankoji-com/rotato/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rotato"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B"]
+ignore = ["B008"]

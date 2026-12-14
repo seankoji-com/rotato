@@ -1,0 +1,812 @@
+"""Operator CLI for Rotato — deterministic, zero-lockout credential rotation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+from rotato import __version__
+from rotato.browser import PlaywrightBrowserFactory
+from rotato.config import (
+    DEFAULT_CONFIG_DIR,
+    RotatoConfig,
+    load_config,
+    render_example_config,
+    resolve_config_path,
+)
+from rotato.harness import UpliftHarness, halt_explanation
+from rotato.llm_client import (
+    FallbackPlanner,
+    OpenAICompatiblePlanner,
+    SubprocessCLIPlanner,
+)
+from rotato.models import ENGINE_VERSION, AccountTarget, RunPolicy
+from rotato.onepassword import OnePasswordAdapter
+from rotato.state import RunLockError, StateStore, acquire_run_lock, parse_state
+from rotato.vault import VaultAdapter
+
+EXIT_OK = 0
+EXIT_CRASH = 1
+EXIT_USAGE = 2
+EXIT_HALTED = 3
+
+DEFAULT_KEY_FILES: tuple[Path, ...] = (DEFAULT_CONFIG_DIR / "llm.key",)
+
+STATE_ADVICE: dict[str, str] = {
+    "NEEDS_HUMAN_RECOVERY": "Sign in by hand. Your vault holds both the old password and `uplift_staged_password`.",
+    "STAGED_UNVERIFIED": (
+        "Unproven change. Try `uplift_staged_password` first, then the saved password (or check `uplift_staged_totp`)."
+    ),
+    "SKIPPED_CAPTCHA": "Bot protection. Rotate by hand in your own browser.",
+    "SKIPPED_MFA_CHALLENGE": "The site asked for a second factor. Rotate by hand.",
+    "SKIPPED_LOGIN_REJECTED": "The site refused the saved credentials. The vault entry may be stale.",
+    "SKIPPED_LOCKED_OUT": "The site reported a lockout or disabled account. Check the account by hand.",
+    "SKIPPED_LOGIN_NOT_FOUND": "No sign-in form found. The site may have changed, or uses single sign-on.",
+    "SKIPPED_OFF_DOMAIN": "Sign-in now lives on another domain. Add that URL to the vault item if it is right.",
+    "SKIPPED_UNREACHABLE": "The site did not answer. It may be gone; consider archiving the entry.",
+    "SKIPPED_UNSUPPORTED_AUTH": "No usable username/password for this entry.",
+    "FAILED_NO_CHANGE": (
+        "Signed in but could not change the password automatically. "
+        "Any typed candidate is archived in `uplift_unused_password`."
+    ),
+    "FAILED_TRANSIENT": "Interrupted by an infrastructure problem. The next run retries it.",
+}
+
+
+def _emit_result(payload: dict[str, Any]) -> None:
+    """Last stdout line, machine-readable. The TUI and scripts read this instead of the exit code."""
+    print("RESULT " + json.dumps(payload, sort_keys=True), flush=True)
+
+
+def _load_manifest(path: Path) -> list[AccountTarget]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_targets = data.get("targets", data) if isinstance(data, dict) else data
+    return [AccountTarget.from_dict(item) for item in raw_targets]
+
+
+def _save_manifest(path: Path, summary_dict: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _select(args: argparse.Namespace) -> list[AccountTarget] | None:
+    targets = _load_manifest(Path(args.manifest))
+    if getattr(args, "item_id", None):
+        targets = [t for t in targets if t.item_id == args.item_id]
+        if not targets:
+            print(f"Error: item_id {args.item_id!r} not found in manifest", file=sys.stderr)
+            return None
+    return targets
+
+
+def _plausible_key(value: str) -> bool:
+    cleaned = value.strip()
+    if len(cleaned) < 8:
+        return False
+    lowered = cleaned.lower()
+    if cleaned in {"...", "changeme", "placeholder"} or lowered.startswith("your-") or lowered.startswith("<"):
+        return False
+    return True
+
+
+def resolve_llm_key(key_file: str | None) -> str:
+    """Resolve an optional LLM API key without ever putting it on a command line.
+
+    Precedence: explicit ``--llm-key-file`` / config ``key_file`` -> ``ROTATO_LLM_API_KEY`` ->
+    ``OPENAI_API_KEY`` -> ``~/.config/rotato/llm.key``. Returns ``""`` when none is configured
+    (valid for local servers such as Ollama or llama.cpp that require no auth).
+    """
+    candidates: list[Path] = [Path(key_file).expanduser()] if key_file else []
+    if not key_file:
+        for env_name in ("ROTATO_LLM_API_KEY", "OPENAI_API_KEY"):
+            env_value = os.environ.get(env_name, "").strip()
+            if _plausible_key(env_value):
+                return env_value
+    candidates.extend(DEFAULT_KEY_FILES)
+    for path in candidates:
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if _plausible_key(value):
+            return value
+    return ""
+
+
+def _build_vault(args: argparse.Namespace, cfg: RotatoConfig, *, dry_run: bool = False) -> VaultAdapter:
+    backend = (getattr(args, "vault_backend", None) or cfg.vault_backend or "onepassword").lower()
+    if backend == "onepassword":
+        account = getattr(args, "op_account", None) or cfg.op_account
+        return OnePasswordAdapter(account_name=account, dry_run=dry_run)
+    raise ValueError(
+        f"Unsupported vault backend {backend!r}. Currently built-in: 'onepassword'. "
+        "Implement rotato.vault.VaultAdapter to add another password manager."
+    )
+
+
+def _merge_denied(cfg: RotatoConfig, cli_values: list[str] | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*cfg.deny_domains, *(cli_values or ()))))
+
+
+def _planner(
+    args: argparse.Namespace,
+    cfg: RotatoConfig,
+    model: str | None,
+) -> OpenAICompatiblePlanner | SubprocessCLIPlanner | FallbackPlanner | None:
+    if getattr(args, "no_llm", False):
+        return None
+
+    raw_cmd = getattr(args, "planner_cmd", None)
+    if raw_cmd:
+        cmd_argv = tuple(shlex.split(raw_cmd))
+    else:
+        cmd_argv = cfg.planner_cmd
+
+    if cmd_argv:
+        return SubprocessCLIPlanner(cmd_argv)
+
+    if not model:
+        return None
+
+    api_key = resolve_llm_key(getattr(args, "llm_key_file", None) or cfg.llm_key_file)
+    base_url = getattr(args, "llm_url", None) or cfg.llm_base_url
+    effort = getattr(args, "reasoning_effort", cfg.llm_reasoning_effort)
+    trusted_hosts = tuple(dict.fromkeys((*cfg.llm_trusted_hosts, *(getattr(args, "trusted_llm_host", None) or ()))))
+    allow_remote = bool(getattr(args, "allow_remote_llm", False) or cfg.llm_allow_remote)
+    allow_paid = bool(getattr(args, "allow_paid_models", False) or cfg.llm_allow_paid_models)
+
+    def _make_client(model_name: str) -> OpenAICompatiblePlanner:
+        return OpenAICompatiblePlanner(
+            base_url=base_url,
+            model=model_name,
+            api_key=api_key,
+            reasoning_effort=effort,
+            trusted_hosts=trusted_hosts,
+            allow_remote=allow_remote,
+            allow_paid_models=allow_paid,
+        )
+
+    primary = _make_client(model)
+    if getattr(args, "no_fallback", False):
+        return primary
+    raw_fallbacks = getattr(args, "fallback_model", None)
+    fallback_names: list[str] = list(raw_fallbacks) if raw_fallbacks else list(cfg.llm_fallback_models)
+    chain: list[OpenAICompatiblePlanner] = [primary]
+    seen = {model.strip().lower()}
+    for fb in fallback_names:
+        fb_clean = (fb or "").strip()
+        if not fb_clean or fb_clean.lower() in seen:
+            continue
+        seen.add(fb_clean.lower())
+        chain.append(_make_client(fb_clean))
+    return FallbackPlanner(chain) if len(chain) > 1 else primary
+
+
+def _progress_writer(state_dir: Path, phase: str):
+    progress_path = state_dir / "progress.json"
+
+    def write(done: int, total: int, label: str) -> None:
+        progress_path.write_text(
+            json.dumps({"active": True, "phase": phase, "done": done, "total": total, "label": label}),
+            encoding="utf-8",
+        )
+        print(f"    {label}", file=sys.stderr, flush=True)
+
+    def clear() -> None:
+        try:
+            progress_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return write, clear
+
+
+def cmd_config_init(args: argparse.Namespace, _cfg: RotatoConfig) -> int:
+    text = render_example_config()
+    if args.stdout:
+        print(text, end="")
+        return EXIT_OK
+    dest = resolve_config_path(args.config)
+    if dest.exists() and not args.force:
+        print(f"Config already exists at {dest} (pass --force to overwrite or --stdout to preview).", file=sys.stderr)
+        return EXIT_USAGE
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+    print(f"Wrote starter config to {dest}")
+    return EXIT_OK
+
+
+def cmd_auth_check(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    vault = _build_vault(args, cfg)
+    try:
+        ok, message = vault.health()
+        print(json.dumps({"ok": ok, "message": message}))
+        return EXIT_OK if ok else EXIT_HALTED
+    finally:
+        vault.close()
+
+
+def cmd_vaults(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    vault = _build_vault(args, cfg)
+    try:
+        vaults = [{"id": v.vault_id, "name": v.name} for v in vault.list_vaults()]
+        print(json.dumps(vaults))
+        return EXIT_OK
+    finally:
+        vault.close()
+
+
+def cmd_discover(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    vault = _build_vault(args, cfg)
+    state_dir = Path(args.state_dir).expanduser()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write, clear = _progress_writer(state_dir, "discover")
+
+    def on_progress(done: int, total: int) -> None:
+        pct = int((done / total) * 100) if total > 0 else 0
+        write(done, total, f"Scanning vaults: {done}/{total} ({pct}%)")
+
+    on_progress(0, 0)
+    try:
+        summary = vault.discover_reused_logins(
+            vaults=tuple(args.vault or ()),
+            extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+            include_all_in_scope=not args.reused_only,
+            progress_cb=on_progress,
+        )
+    finally:
+        clear()
+        vault.close()
+    out_path = Path(args.manifest).expanduser()
+    counts = {
+        "total_logins_scanned": summary.total_logins_scanned,
+        "reused_across_hosts_count": summary.reused_across_hosts_count,
+        "skipped_out_of_scope": summary.skipped_out_of_scope,
+        "skipped_has_mfa": summary.skipped_has_mfa,
+        "eligible_target_count": len(summary.targets),
+    }
+    _save_manifest(out_path, {**counts, "targets": [t.to_dict() for t in summary.targets]})
+    print(json.dumps({"manifest": str(out_path), **counts}, indent=2))
+    _emit_result(
+        {
+            "command": "discover",
+            "ok": True,
+            "summary": f"Found {len(summary.targets)} eligible logins "
+            f"({summary.reused_across_hosts_count} with a reused password).",
+        }
+    )
+    return EXIT_OK
+
+
+def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    targets = _select(args)
+    if targets is None:
+        return EXIT_USAGE
+
+    policy = RunPolicy(
+        max_steps_per_phase=args.max_steps_per_phase,
+        account_timeout_s=args.account_timeout_s,
+        max_consecutive_failures=args.max_consecutive_failures,
+        max_attempts_per_account=args.max_attempts,
+        halt_on_needs_human_recovery=not args.continue_on_recovery,
+        enable_totp_enrollment=False if args.no_totp else cfg.enable_totp,
+        archive_non_functional=args.archive_non_functional,
+        password_length=args.password_length,
+        dry_run=args.dry_run,
+        headless=not args.headed,
+        extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+    )
+
+    state_dir = Path(args.state_dir).expanduser()
+    try:
+        lock_cm = acquire_run_lock(state_dir)
+        lock_cm.__enter__()
+    except RunLockError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        _emit_result({"command": "run", "ok": False, "halted": True, "halt_reason": "run_locked", "summary": str(exc)})
+        return EXIT_HALTED
+
+    state = StateStore(state_dir)
+    write, clear = _progress_writer(state_dir, "run")
+    vault = _build_vault(args, cfg, dry_run=args.dry_run)
+    try:
+        nav_model = args.nav_model if args.nav_model is not None else cfg.nav_model
+        harness = UpliftHarness(
+            vault=vault,
+            state=state,
+            llm=None if args.dry_run else _planner(args, cfg, args.model),
+            nav_llm=None if (args.dry_run or not nav_model) else _planner(args, cfg, nav_model),
+            browser_factory=PlaywrightBrowserFactory(),
+            policy=policy,
+        )
+        batch = harness.run_batch(targets, limit=args.limit, resume=not args.no_resume, progress_cb=write)
+        results = [
+            {"item_id": r.item_id, "state": r.state.value, "reason": r.reason, "class": r.failure_class.value}
+            for r in batch.results
+        ]
+        print(
+            json.dumps(
+                {
+                    "run_id": batch.run_id,
+                    "processed": batch.processed,
+                    "already_settled": batch.already_done,
+                    "halted": batch.halted,
+                    "halt_reason": batch.halt_reason,
+                    "results": results,
+                },
+                indent=2,
+            )
+        )
+        _emit_result(
+            {
+                "command": "run",
+                "ok": not batch.halted,
+                "halted": batch.halted,
+                "halt_reason": batch.halt_reason,
+                "halt_explanation": halt_explanation(batch.halt_reason),
+                "processed": batch.processed,
+                "summary": batch.summary,
+            }
+        )
+        return EXIT_HALTED if batch.halted else EXIT_OK
+    finally:
+        vault.close()
+        clear()
+        state.close()
+        lock_cm.__exit__(None, None, None)
+
+
+def cmd_probe(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    targets = _select(args)
+    if targets is None:
+        return EXIT_USAGE
+    state_dir = Path(args.state_dir).expanduser()
+    try:
+        lock_cm = acquire_run_lock(state_dir)
+        lock_cm.__enter__()
+    except RunLockError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        _emit_result({"command": "probe", "ok": False, "summary": str(exc)})
+        return EXIT_HALTED
+    state = StateStore(state_dir)
+    write, clear = _progress_writer(state_dir, "probe")
+    try:
+        harness = UpliftHarness(
+            vault=None,
+            state=state,
+            llm=_planner(args, cfg, args.model),
+            browser_factory=PlaywrightBrowserFactory(),
+            policy=RunPolicy(headless=not args.headed, extra_denied_domains=_merge_denied(cfg, args.deny_domain)),
+        )
+        findings = harness.probe(targets, limit=args.limit, progress_cb=write)
+        tally: dict[str, int] = {}
+        for target, outcome in findings:
+            kind = outcome.split(":", 1)[0]
+            tally[kind] = tally.get(kind, 0) + 1
+            print(f"{kind:<18} {target.registrable_domain:<34} {outcome.split(':', 1)[-1] if ':' in outcome else ''}")
+        ready = tally.get("LOGIN_FORM", 0) + tally.get("IDENTIFIER_FIRST", 0)
+        _emit_result(
+            {
+                "command": "probe",
+                "ok": True,
+                "tally": tally,
+                "summary": f"Probed {len(findings)} site(s) without credentials: {ready} show a sign-in form "
+                f"the harness can use; {len(findings) - ready} will be skipped.",
+            }
+        )
+        return EXIT_OK
+    finally:
+        clear()
+        state.close()
+        lock_cm.__exit__(None, None, None)
+
+
+def cmd_archive_dead(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    """Reversibly archive already-recorded non-functional items (rejected login or dead DNS) in the vault."""
+    state_dir = Path(args.state_dir).expanduser()
+    try:
+        lock_cm = acquire_run_lock(state_dir)
+        lock_cm.__enter__()
+    except RunLockError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        _emit_result({"command": "archive-dead", "ok": False, "summary": str(exc)})
+        return EXIT_HALTED
+    state = StateStore(state_dir)
+    vault = _build_vault(args, cfg, dry_run=args.dry_run)
+    try:
+        rows = state.archivable_non_functional()
+        archived: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for row in rows:
+            item_id = str(row["item_id"])
+            vault_id = str(row["vault_id"])
+            if args.dry_run:
+                archived.append(
+                    {
+                        "item_id": item_id,
+                        "domain": row["registrable_domain"],
+                        "state": row["state"],
+                        "reason": row["last_reason"],
+                    }
+                )
+                continue
+            try:
+                vault.archive_item(item_id, vault_id)
+                state.mark_archived(item_id)
+                updated_row = state.get_account_row(item_id)
+                state.append_audit(
+                    {
+                        "ts": updated_row["updated_at"] if updated_row else "",
+                        "run_id": "archive-dead",
+                        "item_id": item_id,
+                        "phase": "ARCHIVE",
+                        "action": "archive_item",
+                        "target_ref": None,
+                        "outcome": "ok",
+                        "detail": f"non_functional:{row['state']}",
+                    }
+                )
+                archived.append(
+                    {
+                        "item_id": item_id,
+                        "domain": row["registrable_domain"],
+                        "state": row["state"],
+                        "reason": row["last_reason"],
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"item_id": item_id, "domain": row["registrable_domain"], "error": str(exc)[:160]})
+        print(json.dumps({"dry_run": args.dry_run, "archived": archived, "failed": failed}, indent=2))
+        verb = "Would archive" if args.dry_run else "Archived"
+        _emit_result(
+            {
+                "command": "archive-dead",
+                "ok": not failed,
+                "archived_count": len(archived),
+                "failed_count": len(failed),
+                "summary": f"{verb} {len(archived)} non-functional item(s) in vault ({len(failed)} failed).",
+            }
+        )
+        return EXIT_OK if not failed else EXIT_CRASH
+    finally:
+        vault.close()
+        state.close()
+        lock_cm.__exit__(None, None, None)
+
+
+def cmd_status(args: argparse.Namespace, _cfg: RotatoConfig) -> int:
+    state = StateStore(Path(args.state_dir).expanduser())
+    try:
+        summary = state.status_summary()
+        if args.with_accounts:
+            print(json.dumps({"summary": summary, "accounts": state.all_account_rows()}, indent=2))
+        else:
+            print(json.dumps(summary, indent=2))
+        return EXIT_OK
+    finally:
+        state.close()
+
+
+def cmd_report(args: argparse.Namespace, _cfg: RotatoConfig) -> int:
+    """Plain-language follow-up list: what is done, and what is left for a human."""
+    state = StateStore(Path(args.state_dir).expanduser())
+    try:
+        grouped = state.report()
+    finally:
+        state.close()
+    order = ["attention", "completed", "manual", "skipped", "retry", "pending"]
+    titles = {
+        "attention": "NEEDS YOU",
+        "completed": "DONE",
+        "manual": "SIGNED IN, NOT CHANGED (do by hand)",
+        "skipped": "SKIPPED (do by hand, or ignore)",
+        "retry": "WILL RETRY",
+        "pending": "NOT STARTED",
+    }
+    for category in order:
+        states = sorted(name for name in grouped if parse_state(name).category == category)
+        total = sum(len(grouped[name]) for name in states)
+        if not total:
+            continue
+        print(f"\n== {titles[category]} ({total}) ==")
+        for name in states:
+            rows = grouped[name]
+            if category == "pending" and not args.all:
+                print(f"  {name}: {len(rows)} account(s)")
+                continue
+            print(f"  {name} ({len(rows)}): {STATE_ADVICE.get(name, '')}")
+            for row in rows:
+                flags = [
+                    label
+                    for label, on in (
+                        ("passkey offered", row.get("passkey_available")),
+                        ("authenticator offered", row.get("totp_available") and not row.get("totp_enrolled")),
+                        ("TOTP key staged in uplift_staged_totp", row.get("totp_pending")),
+                        ("archived in vault", row.get("archived_in_vault")),
+                    )
+                    if on
+                ]
+                note = f" [{', '.join(flags)}]" if flags else ""
+                print(f"    - {row['registrable_domain']:<32} {row['title'][:34]:<34}{note}")
+                if args.reasons and row.get("last_reason"):
+                    print(f"        {str(row['last_reason'])[:150]}")
+    return EXIT_OK
+
+
+def cmd_selftest(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    from rotato.selftest import Scenario, ScenarioRun, run_selftest
+
+    planner = None
+    if not args.scripted:
+        planner = _planner(args, cfg, args.model)
+        if planner is not None:
+            ok, message = planner.health()
+            if not ok:
+                print(f"Planner not usable ({message}); re-run with --scripted for an offline check.", file=sys.stderr)
+                return EXIT_HALTED
+
+    def report(run: ScenarioRun | None, scenario: Scenario) -> None:
+        if run is None:
+            print(f"SKIP  {scenario.name:<28} needs a planner")
+            return
+        mark = "PASS" if run.ok else "FAIL"
+        print(f"{mark}  {scenario.name:<28} {run.state.value:<28} {scenario.proves}", flush=True)
+        for problem in run.problems:
+            print(f"        ! {problem}")
+        if args.trace or not run.ok:
+            for line in run.audit_text.splitlines():
+                event = json.loads(line)
+                detail = str(event.get("detail", ""))[:110]
+                print(f"        {event['phase']:<17} {event['action']:<22} {event['outcome']:<16} {detail}")
+            print(
+                f"        site: {scenario.site.login_attempts} password submission(s), "
+                f"{scenario.site.change_requests} change request(s); model calls: {len(run.prompts)}"
+            )
+
+    runs = run_selftest(
+        planner=planner,
+        scripted=args.scripted,
+        headless=not args.headed,
+        only=tuple(args.only or ()),
+        report=report,
+    )
+    failed = [run for run in runs if not run.ok]
+    if args.scripted:
+        mode = "scripted stand-in model"
+    elif planner:
+        mode = f"live planner {getattr(planner, 'model', 'none')}"
+    else:
+        mode = "no planner"
+    _emit_result(
+        {
+            "command": "selftest",
+            "ok": not failed,
+            "summary": f"Self-test ({mode}): {len(runs) - len(failed)}/{len(runs)} scenarios passed.",
+            "failed": [run.scenario.name for run in failed],
+        }
+    )
+    return EXIT_OK if not failed else EXIT_CRASH
+
+
+def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
+    active = cfg or load_config()
+    parser = argparse.ArgumentParser(
+        prog="rotato",
+        description=(
+            f"Rotato v{__version__} (engine v{ENGINE_VERSION}): deterministic, zero-lockout credential rotation."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"rotato {__version__} (engine v{ENGINE_VERSION})")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to TOML config file (default: ~/.config/rotato/config.toml or ROTATO_CONFIG)",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=str(active.state_dir),
+        help=f"Private directory for SQLite state and redacted audit.jsonl (default: {active.state_dir})",
+    )
+    parser.add_argument(
+        "--vault-backend",
+        default=active.vault_backend,
+        choices=["onepassword"],
+        help="Vault adapter backend (default: onepassword)",
+    )
+    parser.add_argument(
+        "--op-account",
+        default=active.op_account,
+        help="1Password Desktop account name or UUID for DesktopAuth IPC (default: OP_ACCOUNT or auto-detected)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    manifest_default = str(active.state_dir / "manifest.json")
+
+    def add_llm(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--llm-url",
+            default=active.llm_base_url,
+            help=f"OpenAI-compatible /v1 base URL (default: {active.llm_base_url})",
+        )
+        p.add_argument(
+            "--model",
+            default=active.llm_model,
+            help=f"Primary model name (default: {active.llm_model})",
+        )
+        p.add_argument(
+            "--reasoning-effort",
+            default=active.llm_reasoning_effort,
+            help="Optional reasoning_effort parameter for gateways that support it",
+        )
+        p.add_argument(
+            "--fallback-model",
+            action="append",
+            help="Fallback model(s) used only if the primary refuses or is unavailable (repeatable)",
+        )
+        p.add_argument("--no-fallback", action="store_true", help="Disable fallback models")
+        p.add_argument("--no-llm", action="store_true", help="Deterministic only: never ask a model for help")
+        p.add_argument(
+            "--llm-key-file",
+            default=active.llm_key_file,
+            help="File holding an optional LLM API key (or set ROTATO_LLM_API_KEY / OPENAI_API_KEY)",
+        )
+        p.add_argument(
+            "--trusted-llm-host",
+            action="append",
+            help="Additional private/LAN hostname suffix trusted for local inference (repeatable)",
+        )
+        p.add_argument(
+            "--allow-remote-llm",
+            action="store_true",
+            default=active.llm_allow_remote,
+            help="Explicitly allow non-local LLM endpoints (redacted page structure leaves your network)",
+        )
+        p.add_argument(
+            "--allow-paid-models",
+            action="store_true",
+            default=active.llm_allow_paid_models,
+            help="Allow paid API-billed model prefixes (api-, openrouter/, openai/, anthropic/)",
+        )
+        p.add_argument(
+            "--planner-cmd",
+            default=None,
+            help="Local CLI planner command (e.g. 'claude -p --output-format text'); receives redacted JSON on stdin",
+        )
+
+    p_cfg = sub.add_parser("config-init", help="Write a documented starter ~/.config/rotato/config.toml")
+    p_cfg.add_argument("--force", action="store_true", help="Overwrite an existing config file")
+    p_cfg.add_argument("--stdout", action="store_true", help="Print example config to stdout instead of writing")
+    p_cfg.set_defaults(func=cmd_config_init)
+
+    p_auth = sub.add_parser("auth-check", help="Verify vault connectivity")
+    p_auth.set_defaults(func=cmd_auth_check)
+
+    p_vaults = sub.add_parser("vaults", help="List accessible vaults (JSON)")
+    p_vaults.set_defaults(func=cmd_vaults)
+
+    p_disc = sub.add_parser("discover", help="Scan vault Login items and write a secret-free target manifest")
+    p_disc.add_argument("--manifest", default=manifest_default, help="Output path for the secret-free manifest")
+    p_disc.add_argument("--vault", action="append", help="Limit discovery to specific vault name(s)/ID(s)")
+    p_disc.add_argument("--deny-domain", action="append", help="Additional domain suffix to exclude")
+    p_disc.add_argument(
+        "--reused-only", action="store_true", help="Only include logins with passwords reused across multiple hosts"
+    )
+    p_disc.set_defaults(func=cmd_discover)
+
+    p_run = sub.add_parser("run", help="Run supervised rotation against a manifest")
+    p_run.add_argument("--manifest", default=manifest_default, help="Target manifest path")
+    p_run.add_argument("--item-id", default=None, help="Run a single vault item_id (pilot mode)")
+    p_run.add_argument("--limit", type=int, default=None, help="Max accounts to work on in this run")
+    p_run.add_argument("--dry-run", action="store_true", help="Check scope and MFA filters only; change nothing")
+    p_run.add_argument("--headed", action="store_true", help="Show the Chromium window")
+    p_run.add_argument("--no-totp", action="store_true", help="Rotate passwords only; skip authenticator enrolment")
+    p_run.add_argument(
+        "--archive-non-functional",
+        action="store_true",
+        help="Reversibly archive items proven non-functional (explicit login rejection or dead DNS)",
+    )
+    p_run.add_argument("--no-resume", action="store_true", help="Reprocess items even if already settled")
+    add_llm(p_run)
+    p_run.add_argument(
+        "--nav-model",
+        default=None,
+        help="Optional separate model for navigation only (sees redacted page structure, never secrets)",
+    )
+    p_run.add_argument("--max-steps-per-phase", type=int, default=12)
+    p_run.add_argument("--account-timeout-s", type=float, default=480.0)
+    p_run.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=3,
+        help="Stop after this many infrastructure failures in a row (site problems never stop a batch)",
+    )
+    p_run.add_argument("--max-attempts", type=int, default=2, help="Attempts per account across runs")
+    p_run.add_argument("--continue-on-recovery", action="store_true", help="Do not stop on NEEDS_HUMAN_RECOVERY")
+    p_run.add_argument("--password-length", type=int, default=active.password_length)
+    p_run.add_argument("--deny-domain", action="append", help="Additional domain suffix to exclude")
+    p_run.set_defaults(func=cmd_run)
+
+    p_probe = sub.add_parser("probe", help="Visit sites and report sign-in forms. No credentials, no changes")
+    p_probe.add_argument("--manifest", default=manifest_default, help="Target manifest path")
+    p_probe.add_argument("--item-id", default=None)
+    p_probe.add_argument("--limit", type=int, default=None)
+    p_probe.add_argument("--headed", action="store_true")
+    p_probe.add_argument("--deny-domain", action="append")
+    add_llm(p_probe)
+    p_probe.set_defaults(func=cmd_probe)
+
+    p_arch = sub.add_parser(
+        "archive-dead",
+        help="Reversibly archive already-recorded non-functional items (rejected login or dead DNS)",
+    )
+    p_arch.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List items that would be archived without changing vault",
+    )
+    p_arch.set_defaults(func=cmd_archive_dead)
+
+    p_stat = sub.add_parser("status", help="Progress counts, passkey flags and items needing attention (JSON)")
+    p_stat.add_argument("--with-accounts", action="store_true", help="Include per-account rows (used by the TUI)")
+    p_stat.set_defaults(func=cmd_status)
+
+    p_rep = sub.add_parser("report", help="Readable follow-up list grouped by what you need to do")
+    p_rep.add_argument("--reasons", action="store_true", help="Include the recorded reason for each account")
+    p_rep.add_argument("--all", action="store_true", help="Also list accounts that have not been started")
+    p_rep.set_defaults(func=cmd_report)
+
+    p_self = sub.add_parser("selftest", help="Run the harness against built-in fake websites in a real browser")
+    p_self.add_argument("--scripted", action="store_true", help="Offline: replace the model with a scripted stand-in")
+    p_self.add_argument("--headed", action="store_true")
+    p_self.add_argument("--only", action="append", help="Run only the named scenario (repeatable)")
+    p_self.add_argument("--trace", action="store_true", help="Print the redacted audit trail of every scenario")
+    add_llm(p_self)
+    p_self.set_defaults(func=cmd_selftest)
+
+    return parser
+
+
+def _extract_config_arg(argv: list[str] | None) -> str | None:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    for idx, token in enumerate(raw):
+        if token == "--config" and idx + 1 < len(raw):
+            return raw[idx + 1]
+        if token.startswith("--config="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _handle_sigterm(_signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Playwright's debug logging prints typed values. Never let an inherited DEBUG setting turn it on.
+    os.environ.pop("DEBUG", None)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    cfg = load_config(_extract_config_arg(argv))
+    parser = build_parser(cfg)
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args, cfg))
+    except KeyboardInterrupt:
+        _emit_result({"command": args.command, "ok": False, "summary": "Interrupted. Progress is saved; run again."})
+        return EXIT_HALTED
+    except Exception as exc:  # noqa: BLE001 - the operator gets one readable line, not a traceback
+        message = str(exc).splitlines()[0][:300] if str(exc) else type(exc).__name__
+        print(f"ERROR {type(exc).__name__}: {message}", file=sys.stderr)
+        _emit_result({"command": args.command, "ok": False, "summary": f"Failed to start: {message}"})
+        return EXIT_CRASH
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
