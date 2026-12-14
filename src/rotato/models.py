@@ -298,6 +298,7 @@ class PageSnapshot:
     dialog_text: str = ""
     blocked_navigation: str | None = None
     http_status: int | None = None
+    invisible_captcha: str | None = None
 
     @property
     def fingerprint(self) -> str:

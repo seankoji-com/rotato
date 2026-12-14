@@ -2229,27 +2229,22 @@ def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) 
     from rotato.browser import PlaywrightBrowserFactory
     from rotato.virtual_sites import VirtualRouter, VirtualSite
 
-    class _SpaLoginSite(VirtualSite):
-        def __init__(self) -> None:
-            super().__init__("spa.example", username="pat@mailbox.test", password=OLD)
-
-        def handle(self, method: str, url: str, form: dict[str, str]):  # type: ignore[override]
-            from urllib.parse import urlsplit
-
-            path = urlsplit(url).path
+    class _SpaRouter(VirtualRouter):
+        def _respond(self, site: VirtualSite, method: str, path: str, form: dict[str, str]):  # type: ignore[override]
             if path in {"/", "/login"} and method == "GET":
                 return (
                     200,
+                    {},
                     """<!doctype html><html><head><title>Sign in</title></head><body>
                     <h1>Sign in</h1>
                     <form method="post" action="/login">
                       <div class="field">
                         <div class="InputLabelling">Email address</div>
-                        <input id="u" name="user" type="email" />
+                        <input id="u" name="username" type="email" />
                       </div>
                       <div class="field">
                         <div class="InputLabelling">Account password</div>
-                        <input id="p" name="pass" type="password" />
+                        <input id="p" name="password" type="password" />
                       </div>
                       <button id="go" type="submit" disabled>Log in</button>
                     </form>
@@ -2265,9 +2260,9 @@ def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) 
                     </script>
                     </body></html>""",
                 )
-            return super().handle(method, url, form)
+            return super()._respond(site, method, path, form)
 
-    site = _SpaLoginSite()
+    site = VirtualSite("spa.example", username="pat@mailbox.test", password=OLD)
     target = _target("item-0", "spa.example")
     op = InMemoryVault({"item-0": {"username": "pat@mailbox.test", "email": "pat@mailbox.test", "password": OLD}})
     store = StateStore(tmp_path / "state")
@@ -2276,7 +2271,322 @@ def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) 
             vault=op,
             state=store,
             llm=None,
-            browser_factory=PlaywrightBrowserFactory(local_site_factory=lambda: VirtualRouter({"spa.example": site})),
+            browser_factory=PlaywrightBrowserFactory(local_site_factory=lambda: _SpaRouter({"spa.example": site})),
+            policy=RunPolicy(headless=True),
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch([target])
+        assert not batch.halted
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["password"] == site.password != OLD
+    finally:
+        store.close()
+
+
+def test_hitrate_auth0_shadowed_form_action_and_http_refusal(tmp_path: Path) -> None:
+    """Real Chromium: <button name='action'> must not break HTTPS fill/submit, while HTTP action is still refused."""
+    from rotato.browser import PlaywrightBrowserFactory, SecretFillRefused
+    from rotato.virtual_sites import VirtualRouter, VirtualSite
+
+    class _Auth0ShadowRouter(VirtualRouter):
+        def _respond(self, site: VirtualSite, method: str, path: str, form: dict[str, str]):  # type: ignore[override]
+            if path in {"/", "/login"} and method == "GET":
+                return (
+                    200,
+                    {},
+                    """<!doctype html><html><head><title>Sign in</title></head><body>
+                    <h1>Sign in</h1>
+                    <form method="post" action="/login">
+                      <label for="u">Email</label>
+                      <input id="u" name="username" type="email" />
+                      <label for="p">Password</label>
+                      <input id="p" name="password" type="password" />
+                      <button type="submit" name="action" value="default">Continue</button>
+                      <button type="button" name="action" value="other">Other</button>
+                    </form>
+                    </body></html>""",
+                )
+            if path == "/http-downgrade" and method == "GET":
+                return (
+                    200,
+                    {},
+                    """<!doctype html><html><head><title>Downgrade</title></head><body>
+                    <form method="post" action="http://auth0-shadow.example/login">
+                      <input id="p" name="password" type="password" />
+                      <button type="submit" name="action" value="default">Continue</button>
+                    </form>
+                    </body></html>""",
+                )
+            return super()._respond(site, method, path, form)
+
+    site = VirtualSite("auth0-shadow.example", username="pat@mailbox.test", password=OLD)
+    target = _target("item-0", "auth0-shadow.example")
+    op = InMemoryVault({"item-0": {"username": "pat@mailbox.test", "email": "pat@mailbox.test", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    try:
+        factory = PlaywrightBrowserFactory(
+            local_site_factory=lambda: _Auth0ShadowRouter({"auth0-shadow.example": site})
+        )
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=None,
+            browser_factory=factory,
+            policy=RunPolicy(headless=True),
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch([target])
+        assert not batch.halted
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["password"] == site.password != OLD
+
+        # Even with <button name="action"> shadowing form.action, a plaintext HTTP action attribute MUST be refused.
+        sess = factory.open_session(pinned_domain="auth0-shadow.example", headless=True)
+        try:
+            sess.goto("https://auth0-shadow.example/http-downgrade")
+            box = SecretBox()
+            box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+            snap = sess.snapshot(box)
+            pw_ref = next(e.ref for e in snap.elements if e.kind == "password")
+            with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_form_action"):
+                sess.fill_secret(pw_ref, SecretHandle.CURRENT_PASSWORD, box)
+        finally:
+            sess.close()
+            factory.close()
+    finally:
+        store.close()
+
+
+def test_hitrate_http_503_gate_and_post_login_mfa_mapping() -> None:
+    """HTTP 503 empty error page maps to UNREACHABLE; post-login MFA_CHALLENGE from planner maps to LoginOutcome.MFA."""
+    from rotato.flows import SiteFlows
+
+    class _DummySession:
+        def __init__(self, snap: PageSnapshot) -> None:
+            self._snap = snap
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return self._snap
+
+        def goto(self, url: str) -> int:
+            return self._snap.http_status or 200
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def click(self, _ref: str) -> None:
+            return None
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+
+    snap_503 = PageSnapshot(
+        url="https://down.example/login",
+        title="503 Service Unavailable",
+        headings=(),
+        alerts=(),
+        elements=(),
+        http_status=503,
+        text_lines=("503 Service Unavailable",),
+    )
+    flows = SiteFlows(
+        session=_DummySession(snap_503),  # type: ignore[arg-type]
+        target=_target("i1", "down.example"),
+        secret_box=box,
+        policy=RunPolicy(),
+        record=lambda *_a, **_kw: None,
+        planner=None,
+    )
+    gated = flows._gate(snap_503)
+    assert gated is not None and gated.outcome is LoginOutcome.UNREACHABLE
+
+    class _MfaModel:
+        def next_action(self, **_kw: Any) -> AgentAction:
+            return AgentAction.from_dict(
+                {"action": "skip", "skip_code": "MFA_CHALLENGE", "reason": "additional security check"}
+            )
+
+    snap_post_login = PageSnapshot(
+        url="https://mfa.example/account",
+        title="Account",
+        headings=("Additional security check",),
+        alerts=(),
+        elements=(_el("e1", "button", text="Continue"),),
+        text_lines=("Additional security check required",),
+    )
+    flows_mfa = SiteFlows(
+        session=_DummySession(snap_post_login),  # type: ignore[arg-type]
+        target=_target("i2", "mfa.example"),
+        secret_box=box,
+        policy=RunPolicy(),
+        record=lambda *_a, **_kw: None,
+        planner=_MfaModel(),  # type: ignore[arg-type]
+    )
+    nav = flows_mfa.reach_change_form()
+    assert not nav.found and nav.gate is LoginOutcome.MFA
+
+
+def test_hitrate_devise_change_form_authenticated_spa_and_policy_max_len() -> None:
+    """Rails Devise (new/confirm/current) maps cleanly; authenticated SPAs allow 2-field forms without logout link."""
+    from rotato.classify import extract_password_max_length
+
+    # 1. Rails Devise order: Password (unlabelled new), Password confirmation, Current password
+    snap_devise = PageSnapshot(
+        url="https://studio.example/users/edit",
+        title="Account settings",
+        headings=("Edit account",),
+        alerts=(),
+        elements=(
+            _el("e13", "input", "password", label="Password", name="user[password]", form=0),
+            _el("e14", "input", "password", label="Password confirmation", name="user[password_confirmation]", form=0),
+            _el("e15", "input", "password", label="Current password", name="user[current_password]", form=0),
+            _el("e18", "button", "submit", text="Update", form=0),
+        ),
+        has_logout=True,
+    )
+    cf = find_change_form(snap_devise, authenticated=True)
+    assert cf is not None
+    assert cf.new.ref == "e13" and cf.confirm is not None and cf.confirm.ref == "e14"
+    assert cf.current is not None and cf.current.ref == "e15"
+    assert cf.submit is not None and cf.submit.ref == "e18"
+
+    # 2. Authenticated SPA with logout hidden in avatar dropdown: 2-field (new, confirm) accepted on settings URL
+    snap_spa_settings = PageSnapshot(
+        url="https://app.example/settings/password",
+        title="Settings",
+        headings=("Change password",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "password", label="New password", name="new_password", form=0),
+            _el("e2", "input", "password", label="Confirm password", name="confirm_password", form=0),
+            _el("e3", "button", "submit", text="Save", form=0),
+        ),
+        has_logout=False,
+    )
+    assert find_change_form(snap_spa_settings, authenticated=False) is None
+    cf_spa = find_change_form(snap_spa_settings, authenticated=True)
+    assert cf_spa is not None and cf_spa.new.ref == "e1" and cf_spa.confirm is not None and cf_spa.confirm.ref == "e2"
+
+    # 3. Public /register or /reset-password page MUST still be rejected even with authenticated=True
+    snap_public_reg = PageSnapshot(
+        url="https://app.example/register",
+        title="Create account",
+        headings=("Sign up",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "password", label="New password", name="new_password", form=0),
+            _el("e2", "input", "password", label="Confirm password", name="confirm_password", form=0),
+        ),
+        has_logout=False,
+    )
+    assert find_change_form(snap_public_reg, authenticated=True) is None
+
+    # 4. Policy max-length extraction from visible text
+    snap_policy = PageSnapshot(
+        url="https://shop.example/account/password",
+        title="Password",
+        headings=(),
+        alerts=(),
+        elements=(),
+        text_lines=("Password must be 8 to 16 characters long.", "Include at least 1 number."),
+    )
+    assert extract_password_max_length(snap_policy) == 16
+
+
+def test_hitrate_auth0_identifier_prefers_email_and_invisible_captcha_400() -> None:
+    """Auth0 inputs (name='username', autocomplete='email') use EMAIL; HTTP 400 + invisible captcha -> CAPTCHA."""
+    from rotato.flows import SiteFlows
+
+    box = SecretBox()
+    box.register(SecretHandle.USERNAME, "nickhandle")
+    box.register(SecretHandle.EMAIL, "pat@mailbox.test")
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+
+    snap_400 = PageSnapshot(
+        url="https://id.shop.example/u/login/identifier",
+        title="Sign in",
+        headings=(),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "text", label="Email Address *", name="username", autocomplete="email", form=0),
+            _el("e2", "button", "submit", name="action", text="Continue", form=0),
+        ),
+        http_status=400,
+        invisible_captcha="hidden_captcha_token",
+    )
+
+    class _DummySession:
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return snap_400
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> None:
+            return None
+
+    flows = SiteFlows(
+        session=_DummySession(),  # type: ignore[arg-type]
+        target=_target("i1", "shop.example"),
+        secret_box=box,
+        policy=RunPolicy(),
+        record=lambda *_a, **_kw: None,
+        planner=None,
+    )
+    assert flows._identifier_handle(snap_400.elements[0]) is SecretHandle.EMAIL
+    step_res = flows._await_password_step(Phase.LOGIN, (), ())
+    assert step_res is not None and step_res.outcome is LoginOutcome.CAPTCHA
+    assert "hidden_captcha_token" in step_res.reason
+
+
+def test_hitrate_ref_shift_after_password_fill_does_not_skip_submit(tmp_path: Path) -> None:
+    """Real Chromium: mounting a new element above the password input must not trigger false auto_submitted."""
+    from rotato.browser import PlaywrightBrowserFactory
+    from rotato.virtual_sites import VirtualRouter, VirtualSite
+
+    class _RefShiftRouter(VirtualRouter):
+        def _respond(self, site: VirtualSite, method: str, path: str, form: dict[str, str]):  # type: ignore[override]
+            if path in {"/", "/login"} and method == "GET":
+                return (
+                    200,
+                    {},
+                    """<!doctype html><html><head><title>Sign in</title></head><body>
+                    <div id="banner"></div>
+                    <h1>Sign in</h1>
+                    <form method="post" action="/login">
+                      <label for="u">Email</label>
+                      <input id="u" name="username" type="email" />
+                      <label for="p">Password</label>
+                      <input id="p" name="password" type="password" />
+                      <button id="go" type="submit">Log in</button>
+                    </form>
+                    <script>
+                      document.getElementById('p').addEventListener('input', () => {
+                        const b = document.getElementById('banner');
+                        if (!b.firstChild) {
+                          const btn = document.createElement('button');
+                          btn.type = 'button';
+                          btn.textContent = 'Dismiss tip';
+                          b.appendChild(btn);
+                        }
+                      });
+                    </script>
+                    </body></html>""",
+                )
+            return super()._respond(site, method, path, form)
+
+    site = VirtualSite("refshift.example", username="pat@mailbox.test", password=OLD)
+    target = _target("item-0", "refshift.example")
+    op = InMemoryVault({"item-0": {"username": "pat@mailbox.test", "email": "pat@mailbox.test", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=None,
+            browser_factory=PlaywrightBrowserFactory(
+                local_site_factory=lambda: _RefShiftRouter({"refshift.example": site})
+            ),
             policy=RunPolicy(headless=True),
             network_check=lambda: True,
         )

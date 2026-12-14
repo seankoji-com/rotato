@@ -417,6 +417,12 @@ DOM_SNAPSHOT_JS = r"""
     }
   }
 
+  const hasEmptyHiddenCaptcha = order.some(
+    (n) => n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'hidden' &&
+           /^(?:captcha|cf-turnstile-response|h-captcha-response|g-recaptcha-response)$/i.test(n.getAttribute('name') || '') &&
+           !(n.value || '').trim()
+  );
+
   let bodyText = body ? (body.innerText || '') : '';
   for (const sr of shadowRoots) {
     for (const c of sr.children) { if (c.innerText) bodyText += '\n' + c.innerText; }
@@ -426,7 +432,7 @@ DOM_SNAPSHOT_JS = r"""
     title: document.title || '',
     readyState: document.readyState,
     headings, notices, elements, iframes, otpSources,
-    dialogOpen, dialogText, logoutVisible, logoutHidden,
+    dialogOpen, dialogText, logoutVisible, logoutHidden, hasEmptyHiddenCaptcha,
     bodyText: bodyText.slice(0, 30000),
     elementCount: found.length,
     keys: found.slice(0, 800).map((item) => item.key),
@@ -566,6 +572,16 @@ class PlaywrightSession:
             except Exception:  # noqa: BLE001
                 pass
             url = page.url or ""
+            if url in {"", "about:blank"}:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not page.is_closed():
+                    url = page.url or ""
+                    if url not in {"", "about:blank"}:
+                        break
+                    try:
+                        page.wait_for_timeout(150)
+                    except Exception:  # noqa: BLE001
+                        break
             if url.startswith("http") and self._decide(url).allowed:
                 self._page = page
                 break
@@ -822,6 +838,14 @@ class PlaywrightSession:
             raw.get("iframes") or [],
             element_count=int(raw.get("elementCount", len(elements)) or 0),
         )
+        invisible_captcha: str | None = None
+        if raw.get("hasEmptyHiddenCaptcha"):
+            invisible_captcha = "hidden_captcha_token"
+        elif any(
+            isinstance(f, dict) and "challenges.cloudflare.com" in str(f.get("src", "")).lower()
+            for f in (raw.get("iframes") or [])
+        ):
+            invisible_captcha = "invisible_turnstile"
         element_tuple = () if blocked else tuple(elements)
         scrubbed_lines = tuple(lines)
         mfa = detect_mfa_challenge(url, title, headings, tuple(notices), element_tuple, scrubbed_lines)
@@ -850,6 +874,7 @@ class PlaywrightSession:
             dialog_text=dialog_text,
             blocked_navigation=blocked,
             http_status=self._last_status,
+            invisible_captcha=invisible_captcha,
         )
 
     # -- actions ---------------------------------------------------------------
@@ -891,23 +916,35 @@ class PlaywrightSession:
             if include_default_submit:
                 action_url = locator.evaluate(
                     """el => {
+                      const resolveAttr = (node, attr) => {
+                        const raw = node && node.getAttribute ? node.getAttribute(attr) : null;
+                        if (!raw) return '';
+                        const t = raw.trim();
+                        if (!t || t.startsWith('#') || /^javascript:/i.test(t)) return '';
+                        try { return new URL(t, node.ownerDocument.baseURI).href; } catch { return t; }
+                      };
                       const f = el.form || (el.closest && el.closest('form'));
                       if (!f) return '';
                       const defBtn = f.querySelector(
                         'button:not([type]):not([disabled]), button[type="submit"]:not([disabled]), ' +
                         'input[type="submit"]:not([disabled])'
                       );
-                      if (defBtn && defBtn.getAttribute('formaction')) return defBtn.formAction || '';
-                      return f.action || '';
+                      return resolveAttr(defBtn, 'formaction') || resolveAttr(f, 'action');
                     }""",
                     timeout=2_000,
                 )
             else:
                 action_url = locator.evaluate(
                     """el => {
-                      if (el.getAttribute && el.getAttribute('formaction')) return el.formAction || '';
+                      const resolveAttr = (node, attr) => {
+                        const raw = node && node.getAttribute ? node.getAttribute(attr) : null;
+                        if (!raw) return '';
+                        const t = raw.trim();
+                        if (!t || t.startsWith('#') || /^javascript:/i.test(t)) return '';
+                        try { return new URL(t, node.ownerDocument.baseURI).href; } catch { return t; }
+                      };
                       const f = el.form || (el.closest && el.closest('form'));
-                      return f ? (f.action || '') : '';
+                      return resolveAttr(el, 'formaction') || resolveAttr(f, 'action');
                     }""",
                     timeout=2_000,
                 )
@@ -956,8 +993,24 @@ class PlaywrightSession:
         locator = self._locator(ref)
         try:
             meta = locator.evaluate(
-                "el => ({tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || 'text').toLowerCase(), "
-                "formAction: el.form ? (el.form.action || '') : ''})",
+                """el => {
+                  let formAction = '';
+                  const f = el.form;
+                  if (f && f.getAttribute) {
+                    const raw = f.getAttribute('action');
+                    if (raw) {
+                      const t = raw.trim();
+                      if (t && !t.startsWith('#') && !/^javascript:/i.test(t)) {
+                        try { formAction = new URL(t, f.ownerDocument.baseURI).href; } catch { formAction = t; }
+                      }
+                    }
+                  }
+                  return {
+                    tag: el.tagName.toLowerCase(),
+                    type: (el.getAttribute('type') || 'text').toLowerCase(),
+                    formAction,
+                  };
+                }""",
                 timeout=3_000,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1021,6 +1074,12 @@ class PlaywrightSession:
             self._context.unroute_all(behavior="ignoreErrors")
         except Exception:  # noqa: BLE001
             pass
+        for page in list(self._pages) + [self._page]:
+            try:
+                if not page.is_closed():
+                    page.close()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._context.close()
         except Exception:  # noqa: BLE001
@@ -1052,10 +1111,15 @@ class PlaywrightBrowserFactory:
         try:
             self._pw = sync_playwright().start()
             if self._local_site_factory is None:
+                launch_kwargs: dict[str, Any] = {
+                    "headless": headless,
+                    "args": ["--disable-blink-features=AutomationControlled"],
+                    "ignore_default_args": ["--enable-automation"],
+                }
                 try:
-                    self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
+                    self._browser = self._pw.chromium.launch(channel="chrome", **launch_kwargs)
                 except Exception:  # noqa: BLE001 - fall back to bundled Chromium if Chrome is not installed
-                    self._browser = self._pw.chromium.launch(headless=headless)
+                    self._browser = self._pw.chromium.launch(**launch_kwargs)
             else:
                 self._browser = self._pw.chromium.launch(headless=headless)
         except Exception as exc:  # noqa: BLE001

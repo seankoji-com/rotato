@@ -29,6 +29,7 @@ from rotato.classify import (
     ChangeForm,
     LoginForm,
     consent_dismiss_candidate,
+    extract_password_max_length,
     find_change_form,
     find_change_result,
     find_login_form,
@@ -224,6 +225,12 @@ class SiteFlows:
             return LoginResult(LoginOutcome.CAPTCHA, f"captcha:{snapshot.detected_captcha}")
         if snapshot.http_status in {403, 429} and len(snapshot.elements) <= 5 and find_login_form(snapshot) is None:
             return LoginResult(LoginOutcome.CAPTCHA, f"blocked_http_{snapshot.http_status}")
+        if (
+            snapshot.http_status in {502, 503, 504}
+            and len(snapshot.elements) <= 5
+            and find_login_form(snapshot) is None
+        ):
+            return LoginResult(LoginOutcome.UNREACHABLE, f"http_{snapshot.http_status}")
         return None
 
     def _agent_gate(self, snapshot: PageSnapshot) -> AgentOutcome | None:
@@ -285,8 +292,17 @@ class SiteFlows:
     def _identifier_handle(self, element: PageElement) -> SecretHandle | None:
         has_user = self.box.has(SecretHandle.USERNAME)
         has_email = self.box.has(SecretHandle.EMAIL)
+        visible_prompt = f"{element.label} {element.placeholder}".lower()
         desc = element.descriptor
-        wants_email = element.input_type == "email" or (bool(re.search(r"e-?mail", desc)) and "user" not in desc)
+        wants_email = (
+            element.input_type == "email"
+            or element.autocomplete.lower() == "email"
+            or (
+                bool(re.search(r"e-?mail", visible_prompt))
+                and not re.search(r"\buser|\bmember|\bcustomer", visible_prompt)
+            )
+            or (bool(re.search(r"e-?mail", desc)) and "user" not in desc)
+        )
         if wants_email and has_email:
             return SecretHandle.EMAIL
         if has_user:
@@ -442,6 +458,11 @@ class SiteFlows:
         if isinstance(located, LoginResult):
             return located
         snapshot, form = located
+        if self._dismiss_consent(phase, snapshot):
+            refreshed_snap = self._look(1500)
+            refreshed_form = find_login_form(refreshed_snap)
+            if refreshed_form is not None:
+                snapshot, form = refreshed_snap, refreshed_form
         before_lines = snapshot.text_lines
         before_notices = snapshot.alerts
 
@@ -486,23 +507,22 @@ class SiteFlows:
         if typed != len(self.box.get(password_handle)):
             return LoginResult(LoginOutcome.UNKNOWN, "site_shortened_the_password_field")
         # Guard against forms that auto-submit on password input/blur while leaving a submit button briefly visible.
+        # Never look up the old ref across snapshots (refs renumber when dynamic widgets like "Show password" mount).
         self.session.wait(250)
         after_fill = self.session.snapshot(self.box)
-        pw_after = after_fill.element(form.password.ref)
+        refreshed = find_login_form(after_fill)
         auto_submitted = (
             after_fill.url.split("#")[0] != before_url.split("#")[0]
-            or find_login_form(after_fill) is None
-            or pw_after is None
-            or pw_after.value_len == 0
+            or refreshed is None
+            or refreshed.password is None
+            or refreshed.password.value_len == 0
         )
         if auto_submitted:
             self.record(phase.value, "submit_login", "ok", "auto_submitted_on_input", form.password.ref)
         else:
-            refreshed = find_login_form(after_fill)
-            submit_btn = refreshed.submit if (refreshed is not None and refreshed.submit is not None) else form.submit
-            pw_field = (
-                refreshed.password if (refreshed is not None and refreshed.password is not None) else form.password
-            )
+            assert refreshed is not None and refreshed.password is not None
+            submit_btn = refreshed.submit if refreshed.submit is not None else form.submit
+            pw_field = refreshed.password
             self._submit(phase, submit_btn, pw_field, "submit_login", before_url=before_url)
         return self._await_login_result(phase, before_url, before_lines, before_notices, before_has_logout, totp)
 
@@ -535,6 +555,8 @@ class SiteFlows:
                         continue
             if snapshot.detected_mfa_challenge:
                 return LoginResult(LoginOutcome.MFA, f"passwordless_or_code_login:{snapshot.detected_mfa_challenge}")
+            if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
+                return LoginResult(LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.invisible_captcha}")
             fresh_blob = "\n".join(new_lines(before_lines, snapshot.text_lines))
             if PASSWORDLESS_HINT_RE.search(fresh_blob):
                 return LoginResult(LoginOutcome.MFA, "passwordless_or_email_link_login")
@@ -583,6 +605,13 @@ class SiteFlows:
             if form is not None:
                 if rejection:
                     return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
+                if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
+                    return LoginResult(
+                        LoginOutcome.CAPTCHA,
+                        f"captcha_after_submit:{snapshot.invisible_captcha}",
+                        submitted=True,
+                        totp_used=totp_used,
+                    )
                 last_reason = "sign_in_form_still_showing"
                 weak_polls = 0
             elif rejection:
@@ -599,7 +628,7 @@ class SiteFlows:
                     for el in snapshot.elements
                 )
                 has_password_box = any(el.kind == "password" and not el.disabled for el in snapshot.elements)
-                if not has_password_box and (url_changed or not sign_in_link):
+                if not has_password_box and snapshot.elements and (url_changed or not sign_in_link):
                     weak_polls += 1
                     if weak_polls >= 2:
                         self.landing_url = snapshot.url
@@ -641,7 +670,7 @@ class SiteFlows:
                 totp, passkey = mfa_offer_signals(snapshot)
                 totp_offered = totp_offered or totp
                 passkey_offered = passkey_offered or passkey
-            return find_change_form(snapshot)
+            return find_change_form(snapshot, authenticated=True)
 
         def result(found: bool, reason: str, url: str = "", gate: LoginOutcome | None = None) -> NavResult:
             return NavResult(found, reason, url, totp_offered, passkey_offered, gate)
@@ -664,6 +693,44 @@ class SiteFlows:
             tried.add(candidates[0].signature)
             self._click(phase, candidates[0], "towards_password_settings")
 
+        # Run the model navigator BEFORE blind SECURITY_PATHS guessing so we keep live SPA/account state intact.
+        planner_reason = ""
+        if self.nav_planner is not None:
+
+            def before_nav_secret(handle: SecretHandle, _page: PageSnapshot, _ref: str) -> None:
+                if handle is SecretHandle.CURRENT_PASSWORD and not self.budget.consume("reauth_nav"):
+                    raise SecretFillRefused("submission_budget_exhausted")
+
+            outcome = self.agent.run(
+                planner=self.nav_planner,
+                phase=phase,
+                goal=(
+                    "You are signed in. Reach the page or dialog whose form changes this account's password "
+                    "(usually under Account, Profile, Settings or Security). Report totp_available and "
+                    "passkey_available if you see those options."
+                ),
+                allowed_handles=(SecretHandle.CURRENT_PASSWORD,),
+                done_check=lambda s: find_change_form(s, authenticated=True) is not None,
+                gate=self._agent_gate,
+                before_secret_fill=before_nav_secret,
+                fill_caps={SecretHandle.CURRENT_PASSWORD: 1},
+            )
+            totp_offered = totp_offered or outcome.totp_available
+            passkey_offered = passkey_offered or outcome.passkey_available
+            if outcome.ok:
+                snapshot = self._look(2500)
+                if observe(snapshot) is not None:
+                    return result(True, "change_form_found_by_model", snapshot.url)
+            if outcome.skip_code == "CAPTCHA":
+                return result(False, outcome.reason[:120], gate=LoginOutcome.CAPTCHA)
+            if outcome.skip_code == "MFA_CHALLENGE":
+                return result(False, outcome.reason[:120], gate=LoginOutcome.MFA)
+            if outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
+                return result(False, outcome.reason[:120], gate=LoginOutcome.OFF_DOMAIN)
+            if outcome.skip_code == LoginOutcome.UNREACHABLE.value:
+                return result(False, outcome.reason[:120], gate=LoginOutcome.UNREACHABLE)
+            planner_reason = outcome.reason[:80]
+
         origin = self._loaded_origin
         if origin:
             for path in SECURITY_PATHS:
@@ -685,43 +752,7 @@ class SiteFlows:
                             self.record(phase.value, "change_form", "found", f"known_path:{path}+1")
                             return result(True, "change_form_found", snapshot.url)
 
-        if self.nav_planner is not None:
-            back_to = self.landing_url or start_url
-            if back_to and isinstance(self._goto(back_to), LoginResult):
-                return result(False, "could_not_return_to_account_home")
-
-            def before_nav_secret(handle: SecretHandle, _page: PageSnapshot, _ref: str) -> None:
-                if handle is SecretHandle.CURRENT_PASSWORD and not self.budget.consume("reauth_nav"):
-                    raise SecretFillRefused("submission_budget_exhausted")
-
-            outcome = self.agent.run(
-                planner=self.nav_planner,
-                phase=phase,
-                goal=(
-                    "You are signed in. Reach the page or dialog whose form changes this account's password "
-                    "(usually under Account, Profile, Settings or Security). Report totp_available and "
-                    "passkey_available if you see those options."
-                ),
-                allowed_handles=(SecretHandle.CURRENT_PASSWORD,),
-                done_check=lambda s: find_change_form(s) is not None,
-                gate=self._agent_gate,
-                before_secret_fill=before_nav_secret,
-                fill_caps={SecretHandle.CURRENT_PASSWORD: 1},
-            )
-            totp_offered = totp_offered or outcome.totp_available
-            passkey_offered = passkey_offered or outcome.passkey_available
-            if outcome.ok:
-                snapshot = self._look(2500)
-                if observe(snapshot) is not None:
-                    return result(True, "change_form_found_by_model", snapshot.url)
-            if outcome.skip_code == "CAPTCHA":
-                return result(False, outcome.reason[:120], gate=LoginOutcome.CAPTCHA)
-            if outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
-                return result(False, outcome.reason[:120], gate=LoginOutcome.OFF_DOMAIN)
-            if outcome.skip_code == LoginOutcome.UNREACHABLE.value:
-                return result(False, outcome.reason[:120], gate=LoginOutcome.UNREACHABLE)
-            return result(False, f"change_form_not_found:{outcome.reason[:80]}")
-        return result(False, "change_form_not_found")
+        return result(False, f"change_form_not_found:{planner_reason}" if planner_reason else "change_form_not_found")
 
     def change_password(self, prepare_new_password: Callable[[int], None]) -> ChangeResult:
         """Fill and submit the change-password form.
@@ -732,7 +763,7 @@ class SiteFlows:
         """
         phase = Phase.CHANGE_PASSWORD
         snapshot = self._look(2500)
-        form = find_change_form(snapshot)
+        form = find_change_form(snapshot, authenticated=True)
         probe_url = snapshot.url
         if form is None:
             return self._assisted_change(prepare_new_password, snapshot)
@@ -740,6 +771,9 @@ class SiteFlows:
         if form.current is not None and self._fill(phase, form.current, SecretHandle.CURRENT_PASSWORD) is None:
             return ChangeResult(False, False, reason="current_password_field_refused_input", probe_url=probe_url)
         limits = [el.maxlength for el in (form.new, form.confirm) if el is not None and el.maxlength > 0]
+        text_limit = extract_password_max_length(snapshot)
+        if text_limit > 0:
+            limits.append(text_limit)
         try:
             prepare_new_password(min(limits) if limits else 0)
         except SecretFillRefused as exc:  # e.g. the site caps passwords below a safe length
@@ -754,7 +788,7 @@ class SiteFlows:
                 # Refused or shortened: do not submit. Reconciliation will show the old password still works.
                 return ChangeResult(True, False, reason="new_password_not_accepted_by_field", probe_url=probe_url)
         after_change = self.session.snapshot(self.box)
-        refreshed_change = find_change_form(after_change)
+        refreshed_change = find_change_form(after_change, authenticated=True)
         change_submit = (
             refreshed_change.submit
             if (refreshed_change is not None and refreshed_change.submit is not None)

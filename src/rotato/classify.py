@@ -148,6 +148,7 @@ MFA_CHALLENGE_RE = re.compile(
 MFA_SENT_RE = re.compile(
     r"we(.?ve| have)? (just )?(sent|e-?mailed|texted)|check your (e-?mail|inbox|phone)|magic link|"
     r"verify (it.?s|that it.?s) you|verify your identity|confirm (it.?s|that it.?s) you|"
+    r"additional security check|"
     r"(new|unrecogni[sz]ed) (device|browser)|approve (the|this) (sign|log)[- ]?in|use your passkey",
     re.I,
 )
@@ -553,9 +554,13 @@ def _find_identifier_first(snapshot: PageSnapshot, scope: list[PageElement], ord
     return None
 
 
-def find_change_form(snapshot: PageSnapshot) -> ChangeForm | None:
+def find_change_form(snapshot: PageSnapshot, *, authenticated: bool = False) -> ChangeForm | None:
     """Find a change-password form and map its fields, or None when the mapping is not certain."""
     order = _index(snapshot)
+    page_context = " ".join([snapshot.title, *snapshot.headings])
+    looks_like_public_auth = bool(REGISTER_URL_RE.search(snapshot.url) or RESET_URL_RE.search(snapshot.url)) or (
+        bool(REGISTER_TEXT_RE.search(page_context)) and not bool(NAV_STRONG_RE.search(page_context))
+    )
     for scope in _scopes(snapshot):
         passwords = [el for el in scope if el.kind == "password" and not el.disabled]
         groups: dict[tuple[str, int, bool], list[PageElement]] = {}
@@ -567,8 +572,10 @@ def find_change_form(snapshot: PageSnapshot) -> ChangeForm | None:
                 continue
             current, new, confirm = mapped
             if current is None and not snapshot.has_logout:
-                # Without a current-password box or an authenticated session, this could be a public reset/signup form.
-                continue
+                # Without a current-password box or a visible logout link, only accept when the caller has
+                # already authenticated and the page is not a public registration or forgot-password flow.
+                if not authenticated or looks_like_public_auth:
+                    continue
             members = _group_members(scope, new)
             submit = pick_submit(
                 members,
@@ -597,9 +604,36 @@ _password_role = password_role
 
 _CHANGE_TEMPLATES: dict[int, tuple[tuple[str, ...], ...]] = {
     1: (("new",),),
-    2: (("current", "new"), ("new", "confirm")),
-    3: (("current", "new", "confirm"),),
+    2: (("current", "new"), ("new", "confirm"), ("new", "current")),
+    3: (("current", "new", "confirm"), ("new", "confirm", "current")),
 }
+
+PASSWORD_MAX_LEN_RE = re.compile(
+    r"(?:\b(?:between\s+\d+\s+(?:and|to)\s+|(?:\d{1,2})\s*(?:[-–—]|to)\s*)"
+    r"(\d{1,3})\s*char(?:acter)?s?\b|"
+    r"\b(?:max(?:imum)?(?:\s+of|\s+length(?:\s+is|\s+of)?)?|up\s+to|at\s+most|no\s+more\s+than)\s*"
+    r"(\d{1,3})\s*char(?:acter)?s?\b)",
+    re.I,
+)
+
+
+def extract_password_max_length(snapshot: PageSnapshot) -> int:
+    """Return an explicit maximum password length stated in visible page policy text, or 0 if none."""
+    lines = [*snapshot.alerts, *snapshot.headings, *snapshot.text_lines[:120]]
+    limits: list[int] = []
+    for line in lines:
+        if not line or len(line) > 260:
+            continue
+        if not re.search(r"password|char", line, re.I):
+            continue
+        for match in PASSWORD_MAX_LEN_RE.finditer(line):
+            raw = match.group(1) or match.group(2)
+            if not raw:
+                continue
+            val = int(raw)
+            if 8 <= val <= 128:
+                limits.append(val)
+    return min(limits) if limits else 0
 
 
 def _map_change_fields(

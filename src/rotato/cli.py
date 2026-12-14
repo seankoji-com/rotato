@@ -358,6 +358,10 @@ def cmd_discover(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     vault = _build_vault(args, cfg)
     state_dir = Path(args.state_dir).expanduser()
     state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
     write, clear = _progress_writer(state_dir, "discover")
 
     def on_progress(done: int, total: int) -> None:
