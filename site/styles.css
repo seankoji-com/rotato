@@ -489,6 +489,7 @@ button:focus-visible {
 .band {
   padding: 64px 0;
   border-bottom: 1px solid var(--rule);
+  scroll-margin-top: 72px;
 }
 
 .band-white {
@@ -842,6 +843,105 @@ button:focus-visible {
   white-space: nowrap;
 }
 
+/* Field Trial Benchmark */
+.bench-summary {
+  margin: 0 0 24px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.bench-stat {
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 16px 18px;
+}
+
+.bench-stat-safe {
+  background: var(--verified-soft);
+  border-color: #9ad3c5;
+}
+
+.bench-stat dt {
+  font-size: 0.83rem;
+  color: var(--muted);
+  margin: 0 0 4px;
+}
+
+.bench-stat dd {
+  margin: 0 0 4px;
+  font-family: var(--font-display);
+  font-size: 1.32rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.bench-stat-safe dd {
+  color: var(--verified);
+}
+
+.bench-sub {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.bench-bar-wrap {
+  margin-bottom: 22px;
+}
+
+.bench-bar {
+  display: flex;
+  height: 14px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid var(--rule-strong);
+  background: var(--surface-tint);
+}
+
+.seg-resolved {
+  background: var(--verified);
+}
+
+.seg-nochange {
+  background: var(--brass);
+}
+
+.seg-captcha {
+  background: #335c81;
+}
+
+.seg-scope {
+  background: #728ca3;
+}
+
+.seg-other {
+  background: #c5d1dc;
+}
+
+.bench-legend {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  font-size: 0.83rem;
+  color: var(--muted);
+}
+
+.bench-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
 /* Install & Quickstart */
 .install-box {
   background: var(--surface);
@@ -994,7 +1094,8 @@ button:focus-visible {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .tui-kpis {
+  .tui-kpis,
+  .bench-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -1029,7 +1130,8 @@ button:focus-visible {
     padding: 36px 0 44px;
   }
 
-  .hero-facts {
+  .hero-facts,
+  .bench-summary {
     grid-template-columns: 1fr;
   }
 }

@@ -136,6 +136,10 @@ def _merge_denied(cfg: RotatoConfig, cli_values: list[str] | None) -> tuple[str,
     return tuple(dict.fromkeys((*cfg.deny_domains, *(cli_values or ()))))
 
 
+def _merge_allowed(cfg: RotatoConfig, cli_values: list[str] | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*cfg.allow_domains, *(cli_values or ()))))
+
+
 def _planner(
     args: argparse.Namespace,
     cfg: RotatoConfig,
@@ -408,7 +412,9 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         password_length=args.password_length,
         dry_run=args.dry_run,
         headless=not args.headed,
+        headed_fallback_on_bot_wall=not args.no_headed_fallback,
         extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+        extra_allowed_domains=_merge_allowed(cfg, args.allow_domain),
     )
 
     state_dir = Path(args.state_dir).expanduser()
@@ -828,7 +834,14 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     p_run.add_argument("--item-id", default=None, help="Run a single vault item_id (pilot mode)")
     p_run.add_argument("--limit", type=int, default=None, help="Max accounts to work on in this run")
     p_run.add_argument("--dry-run", action="store_true", help="Check scope and MFA filters only; change nothing")
-    p_run.add_argument("--headed", action="store_true", help="Show the Chromium window")
+    p_run.add_argument(
+        "--headed", action="store_true", help="Show the Chromium window (recommended to reduce WAF/CAPTCHA walls)"
+    )
+    p_run.add_argument(
+        "--no-headed-fallback",
+        action="store_true",
+        help="Disable automatic single headed Chrome retry when headless hits a WAF/HTTP2/bot wall",
+    )
     p_run.add_argument("--no-totp", action="store_true", help="Rotate passwords only; skip authenticator enrolment")
     p_run.add_argument(
         "--archive-non-functional",
@@ -854,6 +867,11 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     p_run.add_argument("--continue-on-recovery", action="store_true", help="Do not stop on NEEDS_HUMAN_RECOVERY")
     p_run.add_argument("--password-length", type=int, default=active.password_length)
     p_run.add_argument("--deny-domain", action="append", help="Additional domain suffix to exclude")
+    p_run.add_argument(
+        "--allow-domain",
+        action="append",
+        help="Additional companion/rebrand auth domain allowed alongside each account's eTLD+1 (repeatable)",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_probe = sub.add_parser("probe", help="Visit sites and report sign-in forms. No credentials, no changes")

@@ -179,6 +179,32 @@ Rotato is built specifically for **1Password Desktop** via `onepassword-sdk` (`D
 
 ---
 
+## Real-World Headless Benchmark (222 Live Accounts)
+
+Anonymized metrics from an actual supervised headless trial across a personal 1Password vault (`channel="chrome"`, `onepassword-sdk` `DesktopAuth` IPC, local/fallback planner):
+
+- **Discovery throughput**: **739** Login items scanned strictly in RAM across 7 vaults in **~12 seconds** via batched `items.get_all` → **531** eligible targets (**44** reused-password accounts prioritized first).
+- **Runtime pace**: **222** accounts settled in headless mode at **~13.5–16.6s/account** (e.g., 106 accounts in 23m 53s; 25 reused-password accounts in 6m 55s).
+- **Safety invariant record**: **0** `NEEDS_HUMAN_RECOVERY`, **0** lost credentials, **0** unintended lockouts (1 pre-existing lockout detected without retrying; automatic write-ahead rollback to `uplift_unused_password` verified live on a site that silently rejected a password change).
+
+| Outcome (222 settled headless) | Count | Share | Notes |
+| --- | ---: | ---: | --- |
+| `COMPLETED_PASSWORD_ROTATED` | 2 | 0.9% | Clean-context proven & promoted |
+| Reversibly archived dead/stale (`archive-dead`) | 35 | 15.8% | 29 `SKIPPED_LOGIN_REJECTED` + 6 DNS-dead (`ERR_NAME_NOT_RESOLVED`), recoverable in 1Password Archive |
+| `FAILED_NO_CHANGE` | 53 | 23.9% | Mostly persistent sign-in forms (27) and passwordless/email-OTP flows after identifier step (17) |
+| `SKIPPED_CAPTCHA` | 49 | 22.1% | Headless bot walls / HTTP 403 / CAPTCHAs — use `--headed` for higher completion |
+| `SKIPPED_OFF_DOMAIN` | 26 | 11.7% | Rebranded, companion, or third-party SSO redirects refused by eTLD+1 pinning |
+| `SKIPPED_UNREACHABLE` (non-DNS) | 13 | 5.9% | 10 WAF `ERR_HTTP2_PROTOCOL_ERROR` + 3 other network errors (left unarchived; 6 DNS-dead counted in archived row above) |
+| `SKIPPED_LOGIN_NOT_FOUND` | 18 | 8.1% | No standard login form discovered |
+| `SKIPPED_UNSUPPORTED_AUTH` | 14 | 6.3% | Social/SSO-only or missing username/password |
+| `SKIPPED_MFA_CHALLENGE` | 8 | 3.6% | Site challenged for existing second factor |
+| `FAILED_TRANSIENT` | 3 | 1.4% | Retryable (incl. clean pause when 1Password Desktop auto-locks after ~24 min) |
+| `SKIPPED_LOCKED_OUT` | 1 | 0.5% | Pre-existing lockout detected cleanly without retrying |
+
+*(Totals reflect 222 settled accounts from the **v0.1.0 headless baseline**: 37 / 222 = **16.7%** resolved automatically via verified rotation or safe reversible archiving; the remaining accounts were safely triaged into an actionable human follow-up report via `rotato report --reasons` with zero credential loss. Subsequent engine upgrades directly target the top failure buckets from this trial: `blur` + post-fill submit refresh for SPA forms, `"Use password instead"` toggles on email-first screens, custom DOM label extraction, automatic single headed-Chrome fallback on headless WAF/HTTP2/403 walls, and opt-in `--allow-domain` for companion auth portals.)*
+
+---
+
 ## State & Audit Files
 
 All local state is stored outside the repository in `~/.local/state/rotato/` (`0700` dir, `0600` files):

@@ -45,6 +45,7 @@ class RotatoConfig:
     vault_backend: str = "onepassword"
     op_account: str | None = None
     deny_domains: tuple[str, ...] = ()
+    allow_domains: tuple[str, ...] = ()
     llm_base_url: str = DEFAULT_LLM_BASE_URL
     llm_model: str = DEFAULT_LLM_MODEL
     llm_fallback_models: tuple[str, ...] = DEFAULT_FALLBACK_MODELS
@@ -96,6 +97,10 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
     deny_domains = _as_str_tuple(scope.get("deny_domains"))
     if env_deny := os.environ.get("ROTATO_DENY_DOMAINS", "").strip():
         deny_domains = tuple(dict.fromkeys((*deny_domains, *_parse_csv(env_deny))))
+
+    allow_domains = _as_str_tuple(scope.get("allow_domains"))
+    if env_allow := os.environ.get("ROTATO_ALLOW_DOMAINS", "").strip():
+        allow_domains = tuple(dict.fromkeys((*allow_domains, *_parse_csv(env_allow))))
 
     llm_base_url = os.environ.get("ROTATO_LLM_URL", "").strip() or str(llm.get("base_url") or DEFAULT_LLM_BASE_URL)
     llm_model = os.environ.get("ROTATO_LLM_MODEL", "").strip() or str(llm.get("model") or DEFAULT_LLM_MODEL)
@@ -149,6 +154,7 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
         vault_backend=vault_backend,
         op_account=op_account,
         deny_domains=deny_domains,
+        allow_domains=allow_domains,
         llm_base_url=llm_base_url,
         llm_model=llm_model,
         llm_fallback_models=llm_fallback_models,
@@ -188,6 +194,11 @@ backend = "onepassword"
 deny_domains = [
   # "aws.amazon.com",
   # "example-internal.corp",
+]
+# Optional companion / rebranded auth domains allowed alongside each account's eTLD+1
+# (never overrides built-in private/local/password-manager deny rules):
+allow_domains = [
+  # "auth.partner-sso.example",
 ]
 
 [llm]

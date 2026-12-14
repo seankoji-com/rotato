@@ -407,4 +407,6 @@ class RunPolicy:
     password_length: int = 20
     dry_run: bool = False
     headless: bool = True
+    headed_fallback_on_bot_wall: bool = True
     extra_denied_domains: tuple[str, ...] = field(default_factory=tuple)
+    extra_allowed_domains: tuple[str, ...] = field(default_factory=tuple)

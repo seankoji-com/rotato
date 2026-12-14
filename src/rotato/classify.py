@@ -29,6 +29,19 @@ EMAIL_OPTION_RE = re.compile(
     r"use (a |your )?password( instead)?|e-?mail and password)\b",
     re.I,
 )
+PASSWORD_OPTION_RE = re.compile(
+    r"\b((?:use|enter|try|switch to) (?:a |my |your )?password(?: instead)?|"
+    r"(?:log|sign)[- ]?in with (?:a |your )?password|"
+    r"password instead|continue with password)\b",
+    re.I,
+)
+PASSWORDLESS_HINT_RE = re.compile(
+    r"magic link|sign[- ]?in link|log[- ]?in link|one[- ]?time (?:code|link|passcode)|"
+    r"we(?:'ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?(?:a |an )?(?:code|link|e-?mail)|"
+    r"check your (?:e-?mail|inbox) (?:for|to)|enter the (?:\d[- ]?digit )?code|"
+    r"sign[- ]?in with (?:a )?passkey|use your passkey",
+    re.I,
+)
 PHONE_FIELD_RE = re.compile(r"phone|mobile", re.I)
 
 
@@ -37,6 +50,20 @@ def is_phone_only(element: PageElement) -> bool:
     desc = element.descriptor
     wants_phone = element.input_type == "tel" or bool(PHONE_FIELD_RE.search(desc))
     return wants_phone and not re.search(r"e-?mail|user", desc)
+
+
+def find_password_option(snapshot: PageSnapshot) -> PageElement | None:
+    """Find a secondary 'Use password instead' / 'Sign in with password' toggle on email-first screens."""
+    for el in snapshot.elements:
+        if el.disabled or el.kind not in {"button", "submit", "link"}:
+            continue
+        desc = el.descriptor
+        if not PASSWORD_OPTION_RE.search(desc):
+            continue
+        if RESET_TEXT_RE.search(desc) or REGISTER_TEXT_RE.search(desc):
+            continue
+        return el
+    return None
 
 
 CONTINUE_RE = re.compile(r"\b(next|continue|proceed|submit|go|log\s?-?in|sign\s?-?in|login|verify|confirm)\b", re.I)

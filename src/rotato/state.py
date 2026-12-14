@@ -244,7 +244,14 @@ class StateStore:
         if row is None:
             return True, "new"
         state = parse_state(row["state"])
-        if state.category == "completed" or state in _ENGINE_INDEPENDENT:
+        if state.category == "completed":
+            if int(row.get("totp_pending") or 0):
+                recovery_cap = max(policy.max_attempts_per_account, 2)
+                if int(row.get("recovery_attempts") or 0) >= recovery_cap:
+                    return False, f"{state.value}: totp reconciliation limit reached"
+                return True, "reconcile_totp"
+            return False, f"already {state.value}"
+        if state in _ENGINE_INDEPENDENT:
             return False, f"already {state.value}"
         if state is AccountState.NEEDS_HUMAN_RECOVERY:
             return False, "waiting for operator: NEEDS_HUMAN_RECOVERY"

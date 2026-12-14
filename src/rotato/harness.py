@@ -12,7 +12,9 @@ Invariants this file exists to keep, whatever a website or a model does:
 
 from __future__ import annotations
 
+import os
 import socket
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
@@ -129,6 +131,8 @@ class _Account:
     staged: bool = False  # NEW_PASSWORD is stored in the staged field in vault
     staged_totp: TotpConfig | None = None
     existing_totp: TotpConfig | None = None
+    already_rotated: bool = False
+    use_headed: bool = False
     signed_in: bool = False
     systemic: bool = False
     safety: bool = False
@@ -161,6 +165,30 @@ def _dedupe_targets(targets: list[AccountTarget] | tuple[AccountTarget, ...]) ->
             seen.add(target.item_id)
             unique.append(target)
     return unique
+
+
+_HEADLESS_BOT_WALL_PREFIXES: tuple[str, ...] = (
+    "waf_http2_blocked",
+    "blocked_http_403",
+    "captcha:human_gate",
+)
+
+
+def _display_available() -> bool:
+    """Return True when a desktop GUI session is available for headed Chrome fallback."""
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        return False
+    if sys.platform == "darwin" or sys.platform == "win32":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _is_headless_bot_wall(login: LoginResult) -> bool:
+    return (
+        login.outcome is LoginOutcome.CAPTCHA
+        and not login.submitted
+        and any(login.reason.startswith(prefix) for prefix in _HEADLESS_BOT_WALL_PREFIXES)
+    )
 
 
 def _default_network_check() -> bool:
@@ -462,19 +490,23 @@ class UpliftHarness:
         )
         return AccountResult(ctx.target.item_id, state, ctx.box.scrub_text(reason)[:300], failure, ctx.signed_in)
 
-    def _open_session(self, target: AccountTarget) -> BrowserSession:
+    def _open_session(self, target: AccountTarget, *, headless: bool | None = None) -> BrowserSession:
         # A login item can legitimately span domains (a shop and its account portal). Only domains the
-        # user already saved on that same vault item are added, and the global denylist still applies.
+        # user already saved on that same vault item (or explicitly allowlisted) are added, and global denylist applies.
         allowed: list[str] = []
         for url in target.urls:
             decision = evaluate_url_scope(url, self.policy.extra_denied_domains)
             if decision.allowed and decision.registrable_domain not in {target.registrable_domain, *allowed}:
                 allowed.append(decision.registrable_domain)
+        for extra in self.policy.extra_allowed_domains:
+            decision = evaluate_url_scope(f"https://{extra.strip().lstrip('.')}/", self.policy.extra_denied_domains)
+            if decision.allowed and decision.host not in {target.registrable_domain, *allowed}:
+                allowed.append(decision.host)
         return self.browser_factory.open_session(
             pinned_domain=target.registrable_domain,
             extra_allowed_domains=tuple(allowed),
             extra_denied_domains=self.policy.extra_denied_domains,
-            headless=self.policy.headless,
+            headless=self.policy.headless if headless is None else headless,
         )
 
     def _flows(self, ctx: _Account, session: BrowserSession, deadline: float | None = None) -> Any:
@@ -537,6 +569,7 @@ class UpliftHarness:
         row = self.state.get_account_row(target.item_id) or {}
         row_state = parse_state(row.get("state"))
         already_rotated = bool(getattr(creds, "already_rotated", False))
+        ctx.already_rotated = already_rotated or row_state is AccountState.COMPLETED_PASSWORD_ROTATED
         # Crash after vault promotion removed the staged field, before SQLite recorded COMPLETED: do not rotate again.
         if (
             (row.get("promotion_pending") or row_state in {AccountState.VERIFYING, AccountState.STAGED})
@@ -564,6 +597,14 @@ class UpliftHarness:
             return self._reconcile(ctx, confirmed=False, probe_url=str(row.get("auth_probe_url") or ""))
 
         unfinished = bool(creds.staged_new_password or staged_totp_uri)
+        if row_state is AccountState.COMPLETED_PASSWORD_ROTATED and not unfinished:
+            # Password was already rotated and staged TOTP is no longer in vault: preserve completion, never re-rotate.
+            return self._finish(
+                ctx,
+                AccountState.COMPLETED_PASSWORD_ROTATED,
+                "already_rotated_staged_totp_cleared_in_vault",
+                totp_pending=False,
+            )
         if (creds.existing_totp_uri or creds.has_passkey) and not unfinished:
             return self._finish(ctx, AccountState.SKIPPED_HAS_MFA, "existing_totp_or_passkey_in_vault")
 
@@ -606,10 +647,23 @@ class UpliftHarness:
         nav: NavResult | None = None
         change: ChangeResult | None = None
         session_error = ""
-        session = self._open_session(target)
+        session: BrowserSession | None = self._open_session(target)
         try:
             flows = self._flows(ctx, session)
             login = flows.login(SecretHandle.CURRENT_PASSWORD)
+            if (
+                self.policy.headless
+                and self.policy.headed_fallback_on_bot_wall
+                and _is_headless_bot_wall(login)
+                and _display_available()
+            ):
+                ctx.record(Phase.LOGIN.value, "headed_fallback", "retry", login.reason)
+                ctx.use_headed = True
+                session.close()
+                session = None
+                session = self._open_session(target, headless=False)
+                flows = self._flows(ctx, session)
+                login = flows.login(SecretHandle.CURRENT_PASSWORD)
             ctx.record(Phase.LOGIN.value, "login_result", login.outcome.value, login.reason)
             if not login.accepted:
                 if login.outcome is LoginOutcome.UNREACHABLE and not self.network_check():
@@ -670,7 +724,8 @@ class UpliftHarness:
             session_error = box.scrub_text(f"{type(exc).__name__}: {exc}")[:160]
             ctx.notes.append(f"session_error:{session_error}")
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
         # 5. Nothing was typed: nothing to prove, and no further sign-ins are spent on the account.
         if not ctx.staged and ctx.staged_totp is None:
@@ -799,6 +854,14 @@ class UpliftHarness:
                 )
                 ctx.staged = False
             if self._promote_totp_if_proven(ctx, old_verdict):
+                if ctx.already_rotated:
+                    return self._finish(
+                        ctx,
+                        AccountState.COMPLETED_TOTP_AND_PASSWORD,
+                        "totp_proven_after_password_rotation",
+                        totp_enrolled=True,
+                        totp_pending=False,
+                    )
                 return self._finish(
                     ctx,
                     AccountState.COMPLETED_TOTP_ONLY,
@@ -807,6 +870,13 @@ class UpliftHarness:
                     totp_pending=False,
                 )
             if ctx.staged_totp is not None:
+                if ctx.already_rotated:
+                    return self._finish(
+                        ctx,
+                        AccountState.COMPLETED_PASSWORD_ROTATED,
+                        "password_rotated_totp_setup_key_still_staged_in_uplift_staged_totp",
+                        totp_pending=True,
+                    )
                 return self._finish(
                     ctx,
                     AccountState.STAGED_UNVERIFIED,
@@ -860,7 +930,7 @@ class UpliftHarness:
             return ctx.probe_control[probe_url]
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 45))
             # If the unauthenticated session sees an authenticated page, the probe URL is NOT proof of login.
             anon_accessible = bool(flows.probe_authenticated(probe_url))
@@ -886,10 +956,24 @@ class UpliftHarness:
             return Verdict(False, False, "password_not_available")
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
             # Proof must not be starved by a slow main session.
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
             result: LoginResult = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
+            if (
+                self.policy.headless
+                and not ctx.use_headed
+                and self.policy.headed_fallback_on_bot_wall
+                and _is_headless_bot_wall(result)
+                and _display_available()
+            ):
+                ctx.record(Phase.VERIFY_LOGIN.value, "headed_fallback", "retry", result.reason)
+                ctx.use_headed = True
+                session.close()
+                session = None
+                session = self._open_session(ctx.target, headless=False)
+                flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
+                result = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
             ctx.record(Phase.VERIFY_LOGIN.value, f"verify_{handle.value.lower()}", result.outcome.value, result.reason)
             if result.outcome is LoginOutcome.LOCKOUT:
                 return Verdict(False, False, f"lockout:{result.reason}", result.totp_used, locked_out=True)

@@ -1736,3 +1736,553 @@ def test_cli_doctor_json_and_human(
     assert by_name["onepassword"]["ok"] is True
     assert by_name["playwright"]["ok"] is True
     assert by_name["planner"]["detail"] == "deterministic-only (--no-llm)"
+
+
+# ---------------------------------------------------------------------------
+# Review-loop Round 1 regression tests (F1-F5)
+# ---------------------------------------------------------------------------
+
+
+def test_f1_promotion_cleanup_preserves_concurrently_replaced_staged_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: If another writer replaces the staged password or TOTP key between Step 1 and readback, never delete it."""
+    op = OnePasswordAdapter(account_name="acct-test")
+
+    # 1. Password promotion interleaving
+    stored_pw = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st", STAGED_FIELD_LABEL, "Concealed", "New-Pass-A!123456"),
+        ],
+    )
+    pw_puts = 0
+
+    def fake_pw_put(item: _SdkItem) -> _SdkItem:
+        nonlocal stored_pw, pw_puts
+        pw_puts += 1
+        stored_pw = _clone_sdk_item(item)
+        if pw_puts == 1:
+            # Concurrent writer replaces staged A with staged B right before readback.
+            for f in stored_pw.fields:
+                if f.title == STAGED_FIELD_LABEL:
+                    f.value = "Concurrent-Pass-B!99"
+        return _clone_sdk_item(stored_pw)
+
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored_pw))
+    monkeypatch.setattr(op, "put_item", fake_pw_put)
+    with pytest.raises(OnePasswordError, match="changed concurrently"):
+        op.promote_staged_password("i1", "v1", "New-Pass-A!123456")
+    fields_after_pw = {f.title: f.value for f in stored_pw.fields}
+    assert fields_after_pw[STAGED_FIELD_LABEL] == "Concurrent-Pass-B!99"
+    assert pw_puts == 1  # cleanup write never ran
+
+    # 2. TOTP promotion interleaving
+    uri_a = "otpauth://totp/Shop?secret=JBSWY3DPEHPK3PXP"
+    uri_b = "otpauth://totp/Shop?secret=MFRGGZDFMZTWQ2LK"
+    stored_totp = _SdkItem(
+        id="i2",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[
+            _SdkField("password", "password", "Concealed", OLD),
+            _SdkField("st_totp", STAGED_TOTP_FIELD_LABEL, "Concealed", uri_a),
+        ],
+    )
+    totp_puts = 0
+
+    def fake_totp_put(item: _SdkItem) -> _SdkItem:
+        nonlocal stored_totp, totp_puts
+        totp_puts += 1
+        stored_totp = _clone_sdk_item(item)
+        if totp_puts == 1:
+            for f in stored_totp.fields:
+                if f.title == STAGED_TOTP_FIELD_LABEL:
+                    f.value = uri_b
+        return _clone_sdk_item(stored_totp)
+
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored_totp))
+    monkeypatch.setattr(op, "put_item", fake_totp_put)
+    with pytest.raises(OnePasswordError, match="changed concurrently"):
+        op.promote_staged_totp("i2", "v1", uri_a)
+    fields_after_totp = {f.title: f.value for f in stored_totp.fields}
+    assert fields_after_totp[STAGED_TOTP_FIELD_LABEL] == uri_b
+    assert totp_puts == 1
+
+
+def test_f2_offline_psl_isolates_shared_hosting_and_bare_suffixes() -> None:
+    """F2: Offline Mozilla PSL (ICANN + Private) + SaaS tenant suffixes isolate independent tenants."""
+    assert extract_registrable_domain("alpha.readthedocs.io") == "alpha.readthedocs.io"
+    assert extract_registrable_domain("beta.readthedocs.io") == "beta.readthedocs.io"
+    assert not is_navigation_allowed("https://beta.readthedocs.io/login", pinned_domain="alpha.readthedocs.io").allowed
+    assert is_navigation_allowed(
+        "https://docs.alpha.readthedocs.io/login", pinned_domain="alpha.readthedocs.io"
+    ).allowed
+    # AWS S3 multi-part private suffix
+    assert extract_registrable_domain("bucket-a.s3.amazonaws.com") == "bucket-a.s3.amazonaws.com"
+    assert not is_navigation_allowed(
+        "https://bucket-b.s3.amazonaws.com/", pinned_domain="bucket-a.s3.amazonaws.com"
+    ).allowed
+    # Supplemental SaaS multi-tenant suffix
+    assert extract_registrable_domain("acme.zendesk.com") == "acme.zendesk.com"
+    assert not is_navigation_allowed("https://evil.zendesk.com/", pinned_domain="acme.zendesk.com").allowed
+    # Bare public/private suffix must never match arbitrary tenant subdomains
+    assert not is_navigation_allowed("https://alpha.readthedocs.io/", pinned_domain="readthedocs.io").allowed
+    assert is_navigation_allowed("https://readthedocs.io/accounts/login/", pinned_domain="readthedocs.io").allowed
+    # F2 Round 2: nested private suffix (tenant.s3.amazonaws.com) must never match parent pin amazonaws.com
+    assert not is_navigation_allowed("https://tenant.s3.amazonaws.com/login", pinned_domain="amazonaws.com").allowed
+    assert not is_navigation_allowed(
+        "https://tenant.s3.amazonaws.com/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("amazonaws.com",),
+    ).allowed
+    # F7: explicit companion hostname allows exact host/subdomain but never sibling hosts
+    assert is_navigation_allowed(
+        "https://auth.partner-sso.example/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("auth.partner-sso.example",),
+    ).allowed
+    assert not is_navigation_allowed(
+        "https://evil.partner-sso.example/login",
+        pinned_domain="shop.example",
+        extra_allowed_domains=("auth.partner-sso.example",),
+    ).allowed
+
+
+def test_f3_fill_secret_refuses_plaintext_http_page_frame_and_form_action() -> None:
+    """F3: Never type credentials into plaintext HTTP pages, frames, or form actions."""
+    from rotato.browser import SecretFillRefused
+
+    assert not evaluate_url_scope("http://shop.example/login", require_https=True).allowed
+    assert evaluate_url_scope("https://shop.example/login", require_https=True).allowed
+
+    def _make_session(page_url: str, frame_url: str, form_action: str) -> PlaywrightSession:
+        sess = object.__new__(PlaywrightSession)
+        sess._pinned_domain = "shop.example"
+        sess._extra_allowed = ()
+        sess._extra_denied = ()
+        sess._local = None
+        sess._blocked = []
+        sess._dialog_messages = []
+        sess._last_status = 200
+
+        class _FakePage:
+            url = page_url
+
+        class _FakeFrame:
+            url = frame_url
+
+        class _FakeLocator:
+            def evaluate(self, _expr: str, timeout: int = 3000) -> dict[str, str]:
+                return {"tag": "input", "type": "password", "formAction": form_action}
+
+            def fill(self, _val: str, timeout: int = 5000) -> None:
+                raise AssertionError("fill() must never be reached on insecure HTTP")
+
+        sess._page = _FakePage()  # type: ignore[assignment]
+        sess._frames = {"": _FakeFrame()}  # type: ignore[assignment]
+        sess._locator = lambda _ref: _FakeLocator()  # type: ignore[assignment]
+        return sess
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+
+    # 1. Plaintext HTTP committed page
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_page"):
+        _make_session(
+            "http://shop.example/login", "http://shop.example/login", "https://shop.example/login"
+        ).fill_secret("e1", SecretHandle.CURRENT_PASSWORD, box)
+
+    # 2. HTTPS page with plaintext HTTP iframe
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_frame"):
+        _make_session(
+            "https://shop.example/login", "http://shop.example/frame", "https://shop.example/login"
+        ).fill_secret("e1", SecretHandle.CURRENT_PASSWORD, box)
+
+    # 3. HTTPS page/frame submitting form to plaintext HTTP action (or <base href="http://..."> downgrade)
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_form_action"):
+        _make_session(
+            "https://shop.example/login", "https://shop.example/login", "http://shop.example/submit"
+        ).fill_secret("e1", SecretHandle.CURRENT_PASSWORD, box)
+
+    # 4. F3 Round 2: button formaction overriding HTTPS form action with plaintext HTTP is refused on click()
+    sess_btn = _make_session("https://shop.example/login", "https://shop.example/login", "https://shop.example/login")
+    sess_btn._secrets_filled = True
+
+    class _FormActionBtnLocator:
+        def evaluate(self, _expr: str, timeout: int = 2000) -> str:
+            return "http://shop.example/steal"
+
+        def click(self, timeout: int = 3000) -> None:
+            raise AssertionError("click() must never proceed to plaintext HTTP formaction")
+
+    sess_btn._locator = lambda _ref: _FormActionBtnLocator()  # type: ignore[assignment]
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_submit_action"):
+        sess_btn.click("e2")
+
+    # 5. F3 Round 2: plaintext HTTP POST is aborted at the route guard once secrets have been filled
+    aborted: list[str] = []
+
+    class _PostFrame:
+        parent_frame = None
+
+    class _PostReq:
+        url = "http://shop.example/login"
+        method = "POST"
+        frame = _PostFrame()
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _PostRoute:
+        request = _PostReq()
+
+        def abort(self, code: str) -> None:
+            aborted.append(code)
+
+        def continue_(self) -> None:
+            raise AssertionError("plaintext HTTP POST after secret fill must be aborted")
+
+    sess_btn._route_guard(_PostRoute())
+    assert aborted == ["blockedbyclient"]
+
+    # 6. F3 Round 3: submit-destination inspection fails closed on evaluation error
+    class _FailingInspectLocator:
+        def evaluate(self, _expr: str, timeout: int = 2000) -> str:
+            raise RuntimeError("detached frame")
+
+        def click(self, timeout: int = 3000) -> None:
+            raise AssertionError("click() must not proceed when destination inspection fails")
+
+    sess_btn._locator = lambda _ref: _FailingInspectLocator()  # type: ignore[assignment]
+    with pytest.raises(SecretFillRefused, match="submit_destination_unverifiable"):
+        sess_btn.click("e2")
+
+    # 7. F3 Round 3: plaintext HTTP GET navigation is also aborted after secrets are filled
+    get_aborted: list[str] = []
+
+    class _GetReq:
+        url = "http://shop.example/login?pw=leak"
+        method = "GET"
+        frame = _PostFrame()
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _GetRoute:
+        request = _GetReq()
+
+        def abort(self, code: str) -> None:
+            get_aborted.append(code)
+
+        def continue_(self) -> None:
+            raise AssertionError("plaintext HTTP GET after secret fill must be aborted")
+
+    sess_btn._route_guard(_GetRoute())
+    assert get_aborted == ["blockedbyclient"]
+
+
+def test_f4_completed_password_with_pending_totp_reconciles_boundedly(tmp_path: Path) -> None:
+    """F4: COMPLETED_PASSWORD_ROTATED + totp_pending=True must remain eligible for bounded TOTP reconciliation."""
+    staged_uri = "otpauth://totp/Shop?secret=JBSWY3DPEHPK3PXP"
+    challenge_totp = False
+
+    class _TotpLaterFlows(FakeFlows):
+        def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
+            res = super().login(handle, totp=totp, phase=phase)
+            if res.accepted and phase is Phase.VERIFY_LOGIN and challenge_totp and totp is not None:
+                return LoginResult(res.outcome, res.reason, submitted=True, totp_used=True)
+            return res
+
+        def reach_change_form(self) -> NavResult:
+            return NavResult(True, "scripted", "https://x.example/security", totp_offered=True)
+
+        def enroll_totp(self, stage: Any) -> TotpResult:
+            cfg = parse_otpauth_uri(staged_uri)
+            stage(cfg, ("CODE-1111", "CODE-2222"))
+            return TotpResult(True, True, "enrolled", cfg)
+
+    site = FakeSite()
+    FakeFlows.sites = {"totp-later.example": site}
+    target = _target("item-0", "totp-later.example")
+    op = InMemoryVault({"item-0": {"username": "pat", "email": "pat@mailbox.test", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    policy = RunPolicy(enable_totp_enrollment=True, max_attempts_per_account=2)
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            policy=policy,
+            flows_factory=_TotpLaterFlows,
+            network_check=lambda: True,
+        )
+        # Run 1: password rotates & promotes, TOTP staged, site doesn't challenge yet.
+        b1 = harness.run_batch([target], resume=True)
+        assert b1.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["staged_totp_uri"] == staged_uri
+        row1 = store.get_account_row("item-0")
+        assert row1 is not None and row1["totp_pending"] == 1
+
+        # Default resume MUST still pick this item up for TOTP reconciliation!
+        needed, why = store.needs_processing("item-0", policy)
+        assert needed and why == "reconcile_totp"
+
+        # Run 2: site now challenges for TOTP -> verify-only run promotes TOTP and marks COMPLETED_TOTP_AND_PASSWORD.
+        challenge_totp = True
+        b2 = harness.run_batch([target], resume=True)
+        assert b2.processed == 1
+        assert b2.results[0].state == AccountState.COMPLETED_TOTP_AND_PASSWORD
+        assert op.items["item-0"]["totp_uri"] == staged_uri
+        assert "staged_totp_uri" not in op.items["item-0"]
+        assert not store.needs_processing("item-0", policy)[0]
+    finally:
+        store.close()
+
+    # F4 Round 2: cap exhaustion stops retries, and missing staged TOTP on resume never re-rotates password.
+    site2 = FakeSite()
+    FakeFlows.sites = {"totp-missing.example": site2}
+    target2 = _target("item-1", "totp-missing.example")
+    op2 = InMemoryVault({"item-1": {"username": "pat", "email": "pat@mailbox.test", "password": OLD}})
+    store2 = StateStore(tmp_path / "state2")
+    challenge_totp = False
+    try:
+        harness2 = UpliftHarness(
+            vault=op2,
+            state=store2,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(FakeFlows.sites),
+            policy=policy,
+            flows_factory=_TotpLaterFlows,
+            network_check=lambda: True,
+        )
+        b_init = harness2.run_batch([target2], resume=True)
+        assert b_init.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        rotated_pw = op2.items["item-1"]["password"]
+        assert rotated_pw != OLD
+        # Simulate staged TOTP disappearing from vault before resume: must preserve COMPLETED and never re-rotate.
+        op2.items["item-1"].pop("staged_totp_uri", None)
+        site2.submissions.clear()
+        b_missing = harness2.run_batch([target2], resume=True)
+        assert b_missing.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op2.items["item-1"]["password"] == rotated_pw
+        assert site2.submissions == []
+        assert not store2.needs_processing("item-1", policy)[0]
+
+        # Cap exhaustion test: repeated unproven TOTP stops at recovery_cap.
+        store2.update_account(
+            "item-1",
+            state=AccountState.COMPLETED_PASSWORD_ROTATED,
+            totp_pending=True,
+            increment_recovery_attempts=True,
+            reason="pending_totp",
+        )
+        store2.update_account(
+            "item-1",
+            state=AccountState.COMPLETED_PASSWORD_ROTATED,
+            totp_pending=True,
+            increment_recovery_attempts=True,
+            reason="pending_totp",
+        )
+        needed_after_cap, why_cap = store2.needs_processing("item-1", policy)
+        assert not needed_after_cap and "limit reached" in why_cap
+    finally:
+        store2.close()
+
+
+def test_f5_stage_totp_verifies_recovery_codes_on_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F5: stage_totp must fail if readback retains the TOTP URI but drops or alters recovery codes."""
+    from rotato.vault import RECOVERY_CODES_FIELD_LABEL
+
+    op = OnePasswordAdapter(account_name="acct-test")
+    stored = _SdkItem(
+        id="i1",
+        vault_id="v1",
+        title="Shop",
+        websites=[_SdkWebsite("https://shop.example/")],
+        fields=[_SdkField("password", "password", "Concealed", OLD)],
+    )
+
+    def fake_put_drops_recovery(item: _SdkItem) -> _SdkItem:
+        nonlocal stored
+        cloned = _clone_sdk_item(item)
+        cloned.fields = [f for f in cloned.fields if f.title != RECOVERY_CODES_FIELD_LABEL]
+        stored = cloned
+        return _clone_sdk_item(stored)
+
+    monkeypatch.setattr(op, "get_item", lambda item_id, vault_id: _clone_sdk_item(stored))
+    monkeypatch.setattr(op, "put_item", fake_put_drops_recovery)
+    with pytest.raises(OnePasswordError, match="totp recovery codes"):
+        op.stage_totp(
+            "i1",
+            "v1",
+            "otpauth://totp/Shop?secret=JBSWY3DPEHPK3PXP",
+            recovery_codes=("AAAA-BBBB", "CCCC-DDDD"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Hit-rate improvement regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_hitrate_use_password_instead_and_passwordless_classification() -> None:
+    """Email-first flows with 'Use password instead' click through; passwordless-only classifies as MFA."""
+    from rotato.classify import find_password_option
+
+    snap_with_toggle = _snap(
+        _el("e1", "button", text="Send one-time code", form=0),
+        _el("e2", "button", text="Use password instead", form=0),
+        _el("e3", "a", text="Forgot password?"),
+        url="https://shop.example/login",
+        title="Sign in",
+    )
+    opt = find_password_option(snap_with_toggle)
+    assert opt is not None and opt.ref == "e2"
+
+    # Forgot-password link must never be mistaken for a password-login toggle.
+    snap_only_reset = _snap(
+        _el("e1", "a", text="Reset your password"),
+        url="https://shop.example/login",
+        title="Sign in",
+    )
+    assert find_password_option(snap_only_reset) is None
+
+
+def test_hitrate_headed_fallback_recovers_headless_bot_wall_and_allow_domains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Headless WAF/HTTP2/human_gate walls retry once in headed mode when display is available."""
+    monkeypatch.setattr("rotato.harness._display_available", lambda: True)
+    seen_headless: list[bool] = []
+    seen_extra_allowed: list[tuple[str, ...]] = []
+
+    class _TrackingFactory(FakeFactory):
+        def open_session(
+            self,
+            *,
+            pinned_domain: str,
+            extra_allowed_domains: tuple[str, ...] = (),
+            headless: bool = True,
+            **_kw: Any,
+        ) -> FakeSession:
+            seen_headless.append(headless)
+            seen_extra_allowed.append(extra_allowed_domains)
+            sess = super().open_session(pinned_domain=pinned_domain)
+            sess.headless = headless  # type: ignore[attr-defined]
+            return sess
+
+    class _WafHeadlessFlows(FakeFlows):
+        def __init__(self, *, session: Any, **kw: Any) -> None:
+            super().__init__(session=session, **kw)
+            self._headless = bool(getattr(session, "headless", True))
+
+        def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
+            # F6: Wall blocks EVERY headless session (both LOGIN and VERIFY_LOGIN).
+            if self._headless:
+                return LoginResult(LoginOutcome.CAPTCHA, "waf_http2_blocked", submitted=False)
+            return super().login(handle, totp=totp, phase=phase)
+
+    site = FakeSite()
+    FakeFlows.sites = {"waf.example": site}
+    target = _target("item-0", "waf.example")
+    op = InMemoryVault({"item-0": {"username": "pat", "email": "pat@mailbox.test", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    policy = RunPolicy(
+        headless=True,
+        headed_fallback_on_bot_wall=True,
+        extra_allowed_domains=("auth.partner-sso.example", "1password.com", "localhost"),
+    )
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=_TrackingFactory(FakeFlows.sites),
+            policy=policy,
+            flows_factory=_WafHeadlessFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch([target])
+        assert not batch.halted
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        # Preflight (True) -> login headless (True) -> headed retry (False) -> verify ALSO uses headed (False)!
+        assert seen_headless[-2:] == [False, False]
+        # F7: Companion auth.partner-sso.example preserved verbatim (not expanded to partner-sso.example);
+        # denied 1password.com & localhost filtered out.
+        assert "auth.partner-sso.example" in seen_extra_allowed[1]
+        assert "partner-sso.example" not in seen_extra_allowed[1]
+        assert "1password.com" not in seen_extra_allowed[1]
+        assert "localhost" not in seen_extra_allowed[1]
+    finally:
+        store.close()
+
+
+def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) -> None:
+    """Real Chromium: disabled submit button unlocks after fill+blur and custom div labels are extracted."""
+    from rotato.browser import PlaywrightBrowserFactory
+    from rotato.virtual_sites import VirtualRouter, VirtualSite
+
+    class _SpaLoginSite(VirtualSite):
+        def __init__(self) -> None:
+            super().__init__("spa.example", username="pat@mailbox.test", password=OLD)
+
+        def handle(self, method: str, url: str, form: dict[str, str]):  # type: ignore[override]
+            from urllib.parse import urlsplit
+
+            path = urlsplit(url).path
+            if path in {"/", "/login"} and method == "GET":
+                return (
+                    200,
+                    """<!doctype html><html><head><title>Sign in</title></head><body>
+                    <h1>Sign in</h1>
+                    <form method="post" action="/login">
+                      <div class="field">
+                        <div class="InputLabelling">Email address</div>
+                        <input id="u" name="user" type="email" />
+                      </div>
+                      <div class="field">
+                        <div class="InputLabelling">Account password</div>
+                        <input id="p" name="pass" type="password" />
+                      </div>
+                      <button id="go" type="submit" disabled>Log in</button>
+                    </form>
+                    <script>
+                      const u = document.getElementById('u');
+                      const p = document.getElementById('p');
+                      const go = document.getElementById('go');
+                      let blurred = false;
+                      p.addEventListener('blur', () => { blurred = true; check(); });
+                      function check() { go.disabled = !(u.value && p.value && blurred); }
+                      u.addEventListener('input', check);
+                      p.addEventListener('input', check);
+                    </script>
+                    </body></html>""",
+                )
+            return super().handle(method, url, form)
+
+    site = _SpaLoginSite()
+    target = _target("item-0", "spa.example")
+    op = InMemoryVault({"item-0": {"username": "pat@mailbox.test", "email": "pat@mailbox.test", "password": OLD}})
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=None,
+            browser_factory=PlaywrightBrowserFactory(local_site_factory=lambda: VirtualRouter({"spa.example": site})),
+            policy=RunPolicy(headless=True),
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch([target])
+        assert not batch.halted
+        assert batch.results[0].state == AccountState.COMPLETED_PASSWORD_ROTATED
+        assert op.items["item-0"]["password"] == site.password != OLD
+    finally:
+        store.close()
