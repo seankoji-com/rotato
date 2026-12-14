@@ -61,8 +61,10 @@ Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), 1Password Desktop (`S
 ```bash
 brew install seankoji-com/tap/rotato
 uv tool install 'rotato[onepassword]'
-playwright install chromium
+uvx playwright install chromium
 ```
+
+*(When installed with `uv tool install`, run `rotato` directly without `uv run`; from a source checkout, prefix commands with `uv run`.)*
 
 **From source:**
 
@@ -81,13 +83,13 @@ make tui
 Check 1Password DesktopAuth IPC, Chromium, state permissions, and active planner config:
 
 ```bash
-uv run rotato doctor
+rotato doctor              # or: uv run rotato doctor (from source)
 ```
 
 Prove every safety invariant locally against 18 built-in fake websites (real Chromium, zero network, zero vault mutations):
 
 ```bash
-uv run rotato selftest --scripted
+rotato selftest --scripted # or: uv run rotato selftest --scripted
 ```
 
 ### 3. Initialize Configuration
@@ -188,12 +190,14 @@ All local state is stored outside the repository in `~/.local/state/rotato/` (`0
 
 ---
 
-## Development
+## Development & Releases
 
 ```bash
 make check       # ruff lint + format check + pytest (unit & Chromium E2E) + go test
 make selftest    # run the 18-scenario offline browser self-test
 ```
+
+Tagging `vX.Y.Z` runs [.github/workflows/release.yml](.github/workflows/release.yml) to cross-compile `rotato-tui` archives with checksums/attestations and attach Python wheel/sdist artifacts to the GitHub Release. To enable automatic PyPI uploads via OIDC Trusted Publishing, register the `pypi` environment on PyPI and set the repository variable `PYPI_PUBLISH_ENABLED=true`.
 
 ## License
 

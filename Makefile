@@ -21,7 +21,7 @@ lint:
 VERSION ?= dev
 
 tui:
-	cd tui && go build -ldflags "-s -w -X main.version=$(VERSION)" -o rotato-tui .
+	cd tui && go build -ldflags "-s -w -X 'main.version=$(VERSION)'" -o rotato-tui .
 
 tui-test:
 	cd tui && go test -v ./...

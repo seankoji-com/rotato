@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -1202,8 +1203,8 @@ func main() {
 	m := initialModel()
 	if strings.TrimSpace(*stateDir) != "" {
 		m.backend.StateDir = strings.TrimSpace(*stateDir)
-		m.backend.Manifest = m.backend.StateDir + string(os.PathSeparator) + "manifest.json"
-		m.backend.AuditLog = m.backend.StateDir + string(os.PathSeparator) + "audit.jsonl"
+		m.backend.Manifest = filepath.Join(m.backend.StateDir, "manifest.json")
+		m.backend.AuditLog = filepath.Join(m.backend.StateDir, "audit.jsonl")
 	}
 	if strings.TrimSpace(*model) != "" {
 		m.backend.Model = strings.TrimSpace(*model)

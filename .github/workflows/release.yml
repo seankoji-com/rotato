@@ -67,9 +67,17 @@ jobs:
             (
               cd tui
               CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -trimpath -ldflags "-s -w -X main.version=${RELEASE_TAG}" \
+                go build -trimpath -ldflags "-s -w -X 'main.version=${RELEASE_TAG}'" \
                 -o "${STAGE}/rotato-tui" .
             )
+            file "${STAGE}/rotato-tui"
+            go version -m "${STAGE}/rotato-tui" | grep -q "GOOS=${GOOS}"
+            go version -m "${STAGE}/rotato-tui" | grep -q "GOARCH=${GOARCH}"
+            if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
+              ACTUAL_VER="$("${STAGE}/rotato-tui" -v)"
+              echo "Verified native binary output: ${ACTUAL_VER}"
+              test "${ACTUAL_VER}" = "rotato-tui ${RELEASE_TAG}"
+            fi
             cp LICENSE README.md "${STAGE}/"
             tar -C "${STAGE}" -czf "release-assets/rotato-tui_${VERSION}_${GOOS}_${GOARCH}.tar.gz" rotato-tui LICENSE README.md
             rm -rf "${STAGE}"
@@ -123,6 +131,14 @@ jobs:
               --generate-notes
           fi
 
+      - name: Note PyPI publish status
+        if: vars.PYPI_PUBLISH_ENABLED != 'true'
+        run: |
+          echo "::notice::Skipping PyPI publish because repository variable PYPI_PUBLISH_ENABLED is not set to 'true'. Configure PyPI OIDC Trusted Publishing for environment 'pypi' and set PYPI_PUBLISH_ENABLED=true to enable automatic uploads."
+
+  # Publishes Python sdist/wheel via PyPI OIDC Trusted Publishing once the `pypi`
+  # GitHub environment is registered on pypi.org and repository variable
+  # `PYPI_PUBLISH_ENABLED` is set to `true`.
   publish-pypi:
     name: Publish to PyPI (OIDC Trusted Publishing)
     needs: [release]
