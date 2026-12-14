@@ -1951,6 +1951,41 @@ def test_f3_fill_secret_refuses_plaintext_http_page_frame_and_form_action() -> N
     sess_btn._route_guard(_PostRoute())
     assert aborted == ["blockedbyclient"]
 
+    # 6. F3 Round 3: submit-destination inspection fails closed on evaluation error
+    class _FailingInspectLocator:
+        def evaluate(self, _expr: str, timeout: int = 2000) -> str:
+            raise RuntimeError("detached frame")
+
+        def click(self, timeout: int = 3000) -> None:
+            raise AssertionError("click() must not proceed when destination inspection fails")
+
+    sess_btn._locator = lambda _ref: _FailingInspectLocator()  # type: ignore[assignment]
+    with pytest.raises(SecretFillRefused, match="submit_destination_unverifiable"):
+        sess_btn.click("e2")
+
+    # 7. F3 Round 3: plaintext HTTP GET navigation is also aborted after secrets are filled
+    get_aborted: list[str] = []
+
+    class _GetReq:
+        url = "http://shop.example/login?pw=leak"
+        method = "GET"
+        frame = _PostFrame()
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _GetRoute:
+        request = _GetReq()
+
+        def abort(self, code: str) -> None:
+            get_aborted.append(code)
+
+        def continue_(self) -> None:
+            raise AssertionError("plaintext HTTP GET after secret fill must be aborted")
+
+    sess_btn._route_guard(_GetRoute())
+    assert get_aborted == ["blockedbyclient"]
+
 
 def test_f4_completed_password_with_pending_totp_reconciles_boundedly(tmp_path: Path) -> None:
     """F4: COMPLETED_PASSWORD_ROTATED + totp_pending=True must remain eligible for bounded TOTP reconciliation."""

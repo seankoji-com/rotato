@@ -492,8 +492,8 @@ class PlaywrightSession:
                 is_main = req.frame.parent_frame is None
                 is_subframe_write = (not is_main) and is_write
                 if is_main or is_subframe_write:
-                    require_https = secrets_filled and is_write
-                    decision = self._decide(req.url, require_https=require_https)
+                    # Once secrets have been filled in this session, refuse any plaintext HTTP downgrade (GET or POST).
+                    decision = self._decide(req.url, require_https=secrets_filled)
                     if not decision.allowed:
                         self._blocked.append(decision)
                         route.abort("blockedbyclient")
@@ -911,8 +911,8 @@ class PlaywrightSession:
                     }""",
                     timeout=2_000,
                 )
-        except Exception:  # noqa: BLE001
-            return
+        except Exception as exc:  # noqa: BLE001 - fail closed when submit destination cannot be verified
+            raise SecretFillRefused(f"submit_destination_unverifiable:{type(exc).__name__}") from None
         dest = str(action_url or "").strip()
         if dest:
             decision = self._decide(dest, require_https=True)
