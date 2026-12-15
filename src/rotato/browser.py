@@ -1465,22 +1465,31 @@ class PlaywrightBrowserFactory:
         clean_context: bool = False,
     ) -> BrowserSession:
         if self._cdp_url is not None and not clean_context and self._local_site_factory is None:
-            cdp_browser = self._ensure_cdp_browser()
-            contexts = list(getattr(cdp_browser, "contexts", ()) or ())
-            if not contexts:
-                raise BrowserLaunchError("Connected Chrome CDP browser has no active context.")
-            try:
-                return PlaywrightSession(
-                    browser=cdp_browser,
-                    pinned_domain=pinned_domain,
-                    extra_allowed_domains=extra_allowed_domains,
-                    extra_denied_domains=extra_denied_domains,
-                    local_site_handler=None,
-                    is_headless=False,
-                    shared_context=contexts[0],
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise BrowserLaunchError(f"Chrome CDP tab failed: {str(exc).splitlines()[0][:200]}") from None
+            last_exc: Exception | None = None
+            for attempt in (1, 2):
+                cdp_browser = self._ensure_cdp_browser()
+                contexts = list(getattr(cdp_browser, "contexts", ()) or ())
+                if not contexts:
+                    self._close_cdp_thread()
+                    last_exc = BrowserLaunchError("Connected Chrome CDP browser has no active context.")
+                    continue
+                try:
+                    return PlaywrightSession(
+                        browser=cdp_browser,
+                        pinned_domain=pinned_domain,
+                        extra_allowed_domains=extra_allowed_domains,
+                        extra_denied_domains=extra_denied_domains,
+                        local_site_handler=None,
+                        is_headless=False,
+                        shared_context=contexts[0],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    # If the previous site crashed the Playwright CDP driver, reconnect once cleanly.
+                    self._close_cdp_thread()
+                    if attempt == 2:
+                        break
+            raise BrowserLaunchError(f"Chrome CDP tab failed: {str(last_exc).splitlines()[0][:200]}") from None
         browser = self._ensure_browser(headless)
         try:
             return PlaywrightSession(
