@@ -112,7 +112,12 @@ def test_history(case, monkeypatch):
     monkeypatch.setattr(selftest, "VirtualRouter", lambda sites: HistoryRouter(sites, case))
 
     rotated = case.delay_ms > 0
-    expected = AccountState.COMPLETED_PASSWORD_ROTATED if rotated else AccountState.FAILED_NO_CHANGE
+    if rotated:
+        expected = AccountState.COMPLETED_PASSWORD_ROTATED
+    elif case.reason == SHORT:
+        expected = AccountState.SKIPPED_UNSUPPORTED_AUTH
+    else:
+        expected = AccountState.FAILED_NO_CHANGE
     scenario = selftest.Scenario("history", site, expected, case.reason, expect_changed=rotated, max_logins=2)
     run = selftest.run_scenario(scenario, planner=None)
     assert run.ok, run.problems

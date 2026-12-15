@@ -26,15 +26,18 @@ from rotato.browser import (
 from rotato.classify import (
     AUTH_ONLY_URL_RE,
     EMAIL_OPTION_RE,
+    EMAIL_REQUIRED_RE,
     EXTRA_IDENTIFIER_REQUIRED_RE,
     LOGIN_TEXT_RE,
     MISSING_IDENTIFIER_RE,
     PASSWORDLESS_HINT_RE,
+    SECONDARY_EMAIL_RE,
     TERMS_REQUIRED_RE,
     ChangeForm,
     LoginForm,
     captcha_challenge_hint,
     consent_dismiss_candidate,
+    detect_signup_redirect,
     extract_password_max_length,
     find_captcha_input,
     find_change_form,
@@ -255,7 +258,7 @@ class SiteFlows:
         if snapshot.http_status in {403, 429} and len(snapshot.elements) <= 5 and find_login_form(snapshot) is None:
             return LoginResult(LoginOutcome.CAPTCHA, f"blocked_http_{snapshot.http_status}")
         if (
-            snapshot.http_status in {502, 503, 504}
+            snapshot.http_status in {502, 503, 504, 520, 521, 522, 523, 524, 525, 526}
             and len(snapshot.elements) <= 5
             and find_login_form(snapshot) is None
         ):
@@ -401,8 +404,9 @@ class SiteFlows:
         """
         if not self._can_pause_for_captcha():
             return None
-        # Do not stall 90s on a static non-interactive HTTP 403/429 or WAF drop with no challenge widget.
-        if snapshot.detected_captcha is None and not (after_submit and snapshot.invisible_captcha):
+        # Do not stall on static non-interactive HTTP 403/429 walls or hidden/invisible CAPTCHA tokens
+        # that have no visible challenge widget for the user to solve.
+        if snapshot.detected_captcha is None:
             return None
         wait_s = max(5.0, float(self.policy.captcha_wait_s or 120.0))
         bring = getattr(self.session, "bring_to_front", None)
@@ -691,7 +695,7 @@ class SiteFlows:
                         ),
                         done_check=lambda s: find_login_form(s) is not None,
                         gate=self._agent_gate,
-                        max_steps=4,
+                        max_steps=6,
                     )
                     if outcome.ok:
                         snapshot = self._look(2000)
@@ -727,12 +731,14 @@ class SiteFlows:
         before_lines = snapshot.text_lines
         before_notices = snapshot.alerts
 
+        identifier_handle_used: SecretHandle | None = None
         if form.identifier is not None:
             handle = self._identifier_handle(form.identifier)
             if handle is None:
                 return LoginResult(LoginOutcome.UNSUPPORTED, "no_username_or_email_in_vault")
             if self._fill(phase, form.identifier, handle) is None:
                 return LoginResult(LoginOutcome.UNKNOWN, "username_field_refused_input")
+            identifier_handle_used = handle
 
         was_identifier_first = form.identifier_first
         if was_identifier_first:
@@ -744,7 +750,12 @@ class SiteFlows:
                 if refreshed_id is not None and refreshed_id.submit is not None:
                     id_submit = refreshed_id.submit
             self._submit(phase, id_submit, form.identifier, "submit_identifier", before_url=snapshot.url)
-            step = self._await_password_step(phase, before_lines, before_notices)
+            step = self._await_password_step(
+                phase,
+                before_lines,
+                before_notices,
+                identifier_handle_used=identifier_handle_used,
+            )
             if isinstance(step, LoginResult):
                 return step
 
@@ -767,7 +778,7 @@ class SiteFlows:
         if typed is None:
             return LoginResult(LoginOutcome.UNKNOWN, "password_field_refused_input")
         if typed != len(self.box.get(password_handle)):
-            return LoginResult(LoginOutcome.UNKNOWN, "site_shortened_the_password_field")
+            return LoginResult(LoginOutcome.UNSUPPORTED, "site_shortened_the_password_field")
         # Guard against forms that auto-submit on password input/blur while leaving a submit button briefly visible.
         # Never look up the old ref across snapshots (refs renumber when dynamic widgets like "Show password" mount).
         self.session.wait(250)
@@ -794,16 +805,24 @@ class SiteFlows:
             before_has_logout,
             totp,
             expect_password_step=was_identifier_first,
+            password_handle=password_handle,
+            identifier_handle_used=identifier_handle_used,
         )
 
     def _await_password_step(
-        self, phase: Phase, before_lines: tuple[str, ...], before_notices: tuple[str, ...]
+        self,
+        phase: Phase,
+        before_lines: tuple[str, ...],
+        before_notices: tuple[str, ...],
+        *,
+        identifier_handle_used: SecretHandle | None = None,
     ) -> None | LoginResult:
         started = time.monotonic()
         deadline = started + 7
         busy_cap = started + max(7.0, self.policy.busy_wait_cap_s)
         password_toggle_tried = False
         terms_checkbox_tried = False
+        email_retried = False
         while True:
             snapshot = self._look(1800)
             snapshot, gated = self._check_gate(phase, snapshot)
@@ -816,6 +835,41 @@ class SiteFlows:
                 deadline = max(deadline, min(time.monotonic() + 2.0, busy_cap))
             fresh_lines = new_lines(before_lines, snapshot.text_lines)
             fresh_notices = new_lines(before_notices, snapshot.alerts)
+            if any(
+                SECONDARY_EMAIL_RE.search(line) for line in (*fresh_notices, *fresh_lines) if line and len(line) <= 240
+            ):
+                return LoginResult(LoginOutcome.UNSUPPORTED, "identifier_step:secondary_email_linked")
+            if (
+                identifier_handle_used is SecretHandle.USERNAME
+                and not email_retried
+                and any(
+                    EMAIL_REQUIRED_RE.search(line)
+                    for line in (*fresh_notices, *fresh_lines)
+                    if line and len(line) <= 220
+                )
+            ):
+                has_distinct_email = self.box.has(SecretHandle.EMAIL) and self.box.get(
+                    SecretHandle.EMAIL
+                ) != self.box.get(SecretHandle.USERNAME)
+                if has_distinct_email:
+                    refreshed_id = find_login_form(snapshot)
+                    if refreshed_id is not None and refreshed_id.identifier is not None:
+                        email_retried = True
+                        identifier_handle_used = SecretHandle.EMAIL
+                        if self._fill(phase, refreshed_id.identifier, SecretHandle.EMAIL) is not None:
+                            before_lines = snapshot.text_lines
+                            before_notices = snapshot.alerts
+                            self._submit(
+                                phase,
+                                refreshed_id.submit,
+                                refreshed_id.identifier,
+                                "submit_identifier_email_retry",
+                                before_url=snapshot.url,
+                            )
+                            deadline = max(deadline, time.monotonic() + 7)
+                            continue
+                elif "@" not in self.box.get(SecretHandle.USERNAME):
+                    return LoginResult(LoginOutcome.UNSUPPORTED, "identifier_step:email_address_required")
             if not terms_checkbox_tried and any(
                 TERMS_REQUIRED_RE.search(line) for line in (*fresh_notices, *fresh_lines) if line and len(line) <= 220
             ):
@@ -839,6 +893,8 @@ class SiteFlows:
                 return LoginResult(LoginOutcome.LOCKOUT, "identifier_step:lockout")
             if rejection:
                 return LoginResult(LoginOutcome.REJECTED, f"identifier_step:{rejection}")
+            if detect_signup_redirect(snapshot, fresh_lines, fresh_notices):
+                return LoginResult(LoginOutcome.REJECTED, "identifier_step:redirected_to_signup")
             if not password_toggle_tried:
                 pw_toggle = find_password_option(snapshot)
                 if pw_toggle is not None:
@@ -868,13 +924,18 @@ class SiteFlows:
                         deadline = max(deadline, time.monotonic() + 7)
                         continue
                     return LoginResult(LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.invisible_captcha}")
+                has_pw = any(el.kind == "password" and not el.disabled for el in snapshot.elements)
                 diag_bits = [
                     f"status={snapshot.http_status}",
+                    f"path={urlsplit(snapshot.url).path[:40]}",
+                    f"el={len(snapshot.elements)}",
+                    f"pw={int(has_pw)}",
+                    f"busy={int(snapshot.page_busy)}",
                     f"inv={snapshot.invisible_captcha or ''}",
                     "notices=" + " | ".join(new_lines(before_notices, snapshot.alerts)[:3]),
                     "lines=" + " | ".join(new_lines(before_lines, snapshot.text_lines)[:4]),
                 ]
-                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:220]
+                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:260]
                 self.record(phase.value, "login_diag", "info", diag)
                 return LoginResult(LoginOutcome.UNKNOWN, "no_password_step_after_identifier")
             self.session.wait(350)
@@ -889,12 +950,15 @@ class SiteFlows:
         totp: TotpConfig | None,
         *,
         expect_password_step: bool = False,
+        password_handle: SecretHandle | None = None,
+        identifier_handle_used: SecretHandle | None = None,
     ) -> LoginResult:
         started = time.monotonic()
         deadline = started + self.policy.login_result_timeout_s
         busy_cap = started + max(self.policy.login_result_timeout_s, self.policy.busy_wait_cap_s)
         totp_used = False
         post_submit_captcha_tried = False
+        email_retried = False
         weak_polls = 0
         last_reason = "no_response_after_submit"
         while True:
@@ -910,6 +974,50 @@ class SiteFlows:
             fresh_lines = new_lines(before_lines, snapshot.text_lines)
             fresh_notices = new_lines(before_notices, snapshot.alerts)
             form = find_login_form(snapshot, expect_password_step=expect_password_step)
+            if (
+                form is not None
+                and identifier_handle_used is SecretHandle.USERNAME
+                and not email_retried
+                and any(
+                    EMAIL_REQUIRED_RE.search(line)
+                    for line in (*fresh_notices, *fresh_lines)
+                    if line and len(line) <= 220
+                )
+            ):
+                has_distinct_email = self.box.has(SecretHandle.EMAIL) and self.box.get(
+                    SecretHandle.EMAIL
+                ) != self.box.get(SecretHandle.USERNAME)
+                if (
+                    has_distinct_email
+                    and form.identifier is not None
+                    and form.password is not None
+                    and password_handle is not None
+                    and self.budget.consume("login_email_retry")
+                ):
+                    email_retried = True
+                    identifier_handle_used = SecretHandle.EMAIL
+                    if (
+                        self._fill(phase, form.identifier, SecretHandle.EMAIL) is not None
+                        and self._fill(phase, form.password, password_handle) is not None
+                    ):
+                        before_lines = snapshot.text_lines
+                        before_notices = snapshot.alerts
+                        self._submit(
+                            phase,
+                            form.submit,
+                            form.password,
+                            "submit_login_email_retry",
+                            before_url=snapshot.url,
+                        )
+                        deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
+                        continue
+                elif "@" not in self.box.get(SecretHandle.USERNAME):
+                    return LoginResult(
+                        LoginOutcome.UNSUPPORTED,
+                        "login_requires_email_address",
+                        submitted=True,
+                        totp_used=totp_used,
+                    )
             rejection = find_login_rejection(fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "lockout", submitted=True, totp_used=totp_used)
@@ -1024,6 +1132,10 @@ class SiteFlows:
                 if snapshot.has_logout and not before_has_logout:
                     self.landing_url = snapshot.url
                     return LoginResult(LoginOutcome.ACCEPTED, "signed_in_page_with_sign_out", True, totp_used)
+                if detect_signup_redirect(snapshot, fresh_lines, fresh_notices):
+                    return LoginResult(
+                        LoginOutcome.REJECTED, "redirected_to_signup", submitted=True, totp_used=totp_used
+                    )
                 url_changed = snapshot.url.split("#")[0] != before_url.split("#")[0]
                 still_on_login_url = bool(AUTH_ONLY_URL_RE.search(snapshot.url))
                 sign_in_link = any(
@@ -1061,13 +1173,19 @@ class SiteFlows:
                         submitted=True,
                         totp_used=totp_used,
                     )
+                has_pw = any(el.kind == "password" and not el.disabled for el in snapshot.elements)
                 diag_bits = [
                     f"status={snapshot.http_status}",
+                    f"path={urlsplit(snapshot.url).path[:40]}",
+                    f"title={snapshot.title[:40]}",
+                    f"el={len(snapshot.elements)}",
+                    f"pw={int(has_pw)}",
+                    f"busy={int(snapshot.page_busy)}",
                     f"inv={snapshot.invisible_captcha or ''}",
                     "notices=" + " | ".join(fresh_notices[:3]),
                     "lines=" + " | ".join(fresh_lines[:4]),
                 ]
-                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:220]
+                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:280]
                 self.record(phase.value, "login_diag", "info", diag)
                 return LoginResult(LoginOutcome.UNKNOWN, last_reason, submitted=True, totp_used=totp_used)
             self.session.wait(350)

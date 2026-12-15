@@ -143,19 +143,35 @@ LOGIN_REJECT_RE = re.compile(
     r"(?:is\s+|are\s+|was\s+|were\s+)?(?:incc?or+ect|invalid|wrong|"
     r"not\s+(?:valid|correct|found|recogni[sz]ed|registered|entered\s+correctly)|"
     r"unrecogni[sz]ed|isn['’]?t\s+registered|does(?:n['’]?t|\s+not)\s+(?:match|exist)|"
-    r"did(?:n['’]?t|\s+not)\s+match|don['’]?t\s+match|do\s+not\s+match)|"
+    r"did(?:n['’]?t|\s+not)\s+(?:match|work)|don['’]?t\s+match|do\s+not\s+match)|"
     r"(?:no|couldn['’]?t\s+find|could\s+not\s+find|can['’]?t\s+find|cannot\s+find)\s+"
     r"(?:an?\s+|your\s+)?(?:registered\s+|matching\s+)?(?:account|user)|"
     r"(?:couldn['’]?t|could\s+not|unable\s+to)\s+verify\s+(?:your\s+)?(?:account|credentials?)|"
     r"(?:please\s+)?enter\s+(?:a\s+)?valid\s+(?:e-?mail|username|password|credentials?)|"
     r"unable\s+to\s+(?:log|sign)\s*in|"
+    r"(?:was\s+a\s+)?problem\s+with\s+your\s+(?:log|sign)[- ]?in|"
     r"(?:log|sign)[- ]?in\s+failed|login\s+failed|authentication\s+failed|"
     r"check\s+your\s+(?:e-?mail|username|password|details|credentials)|"
     r"invalid\s+credentials|incorrect\s+credentials|wrong\s+credentials|"
     r"(?:password|passcode)\s+must\s+(?:contain|be|have)\s+(?:max(?:imum)?|at\s+most|no\s+more\s+than)\s+\d+|"
+    r"(?:enter\s+(?:a\s+)?)?password\s+(?:must\s+be\s+)?between\s+\d+\s*(?:[-–—]|to|and)\s*\d+\s*char|"
     r"メールアドレス.{0,20}パスワード.{0,20}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
     r"パスワード.{0,16}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
     r"ログイン.{0,12}(?:できません|失敗)",
+    re.I,
+)
+EMAIL_REQUIRED_RE = re.compile(
+    r"e-?mail(?:\s+address)?\s+must\s+contain\b.{0,50}@|"
+    r"\b(?:must|please)\s+enter\s+an?\s+(?:valid\s+)?e-?mail(?:\s+address)?\b|"
+    r"\bvalid\s+e-?mail(?:\s+address)?\s+is\s+required\b",
+    re.I,
+)
+SECONDARY_EMAIL_RE = re.compile(
+    r"already\s+linked\s+to\s+an\s+existing\b.{0,40}\bsecondary\s+e-?mail",
+    re.I,
+)
+SIGNUP_REDIRECT_RE = re.compile(
+    r"\b(create\s+(?:your|an|a)\s+(?:free\s+)?account|create\s+a\s+password|start\s+your\s+free\s+trial)\b",
     re.I,
 )
 EXTRA_IDENTIFIER_REQUIRED_RE = re.compile(
@@ -596,8 +612,12 @@ def _find_password_login(
         # Positive sign-in intent: a bare email+password+Continue form with no login signal could be sign-up.
         # On step 2 of an identifier-first login (expect_password_step=True), sign-in intent is already established.
         ident_login = bool(ident and LOGIN_TEXT_RE.search(ident.descriptor))
-        page_login = bool(LOGIN_TEXT_RE.search(page_context)) and not bool(REGISTER_TEXT_RE.search(page_context))
-        if not (expect_password_step or explicit_form_login or ident_login or page_login or url_is_login):
+        page_login = bool(LOGIN_TEXT_RE.search(page_context)) and not url_is_register and not url_is_reset
+        dialog_head = snapshot.dialog_text[:120] if pw.in_dialog else ""
+        dialog_login = bool(dialog_head and LOGIN_TEXT_RE.search(dialog_head))
+        if not (
+            expect_password_step or explicit_form_login or ident_login or page_login or dialog_login or url_is_login
+        ):
             continue
 
         score = 0
@@ -634,13 +654,19 @@ def _find_identifier_first(snapshot: PageSnapshot, scope: list[PageElement], ord
             continue
         if submit and RESET_TEXT_RE.search(submit.descriptor) and not submit_is_login:
             continue
-        if (url_is_register or page_is_register or url_is_reset or page_is_reset) and not submit_is_login:
+        dialog_head = snapshot.dialog_text[:120] if el.in_dialog else ""
+        dialog_is_register = bool(
+            dialog_head and REGISTER_TEXT_RE.search(dialog_head) and not LOGIN_TEXT_RE.search(dialog_head)
+        )
+        if (
+            url_is_register or page_is_register or dialog_is_register or url_is_reset or page_is_reset
+        ) and not submit_is_login:
             continue
         blob = " ".join([el.descriptor, submit.descriptor if submit else ""])
         if NEWSLETTER_RE.search(blob) and not LOGIN_TEXT_RE.search(blob):
             continue
         signin_context = (
-            (el.in_dialog and bool(LOGIN_TEXT_RE.search(context + " " + blob)))
+            (el.in_dialog and bool(LOGIN_TEXT_RE.search(context + " " + dialog_head + " " + blob)))
             or (bool(LOGINISH_URL_RE.search(snapshot.url)) and not url_is_register and not url_is_reset)
             or bool(LOGIN_TEXT_RE.search(context))
             or submit_is_login
@@ -910,6 +936,27 @@ def consent_dismiss_candidate(snapshot: PageSnapshot) -> PageElement | None:
 def new_lines(before: Iterable[str], after: Iterable[str]) -> list[str]:
     seen = set(before)
     return [line for line in after if line not in seen]
+
+
+def detect_signup_redirect(
+    snapshot: PageSnapshot,
+    fresh_lines: Iterable[str],
+    fresh_notices: Iterable[str],
+) -> bool:
+    """True when a login/identifier submit bounced onto a sign-up / create-account flow (account does not exist)."""
+    if snapshot.has_logout:
+        return False
+    if find_login_form(snapshot) is not None:
+        return False
+    if REGISTER_URL_RE.search(snapshot.url):
+        return True
+    candidates = [snapshot.title, *snapshot.headings, *fresh_notices, *fresh_lines]
+    hits = [line for line in candidates if line and len(line) <= 220 and SIGNUP_REDIRECT_RE.search(line)]
+    if not hits:
+        return False
+    return not any(
+        line and len(line) <= 120 and LOGIN_TEXT_RE.search(line) for line in (snapshot.title, *snapshot.headings)
+    )
 
 
 def find_login_rejection(lines: Iterable[str], notices: Iterable[str]) -> str | None:

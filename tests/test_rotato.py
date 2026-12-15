@@ -198,6 +198,7 @@ def _el(ref: str, tag: str, typ: str = "", label: str = "", **kw: Any) -> PageEl
         in_consent=kw.get("in_consent", False),
         autocomplete=kw.get("autocomplete", ""),
         maxlength=kw.get("maxlength", 0),
+        value_len=kw.get("value_len", 0),
         frame=kw.get("frame", ""),
     )
 
@@ -3528,3 +3529,266 @@ def test_playwriter_cdp_tab_isolation_clean_verify_and_no_403_pause() -> None:
         detected_captcha=None,
     )
     assert flows._wait_for_human_captcha_solve(Phase.LOGIN, snap_403, reason="blocked_http_403") is None
+
+
+def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None:
+    """Cover login rejection wording, signup bounce, secondary-email skip, USERNAME->EMAIL retry, and TargetClosed."""
+    from rotato.browser import DOM_SNAPSHOT_JS, _is_target_closed_error
+    from rotato.classify import detect_signup_redirect, find_login_rejection
+
+    # 1. Additional rejection phrases
+    assert find_login_rejection(("That password didn’t work. Try again.",), ()) == "bad_credentials"
+    assert find_login_rejection(("There was a problem with your login.",), ()) == "bad_credentials"
+    assert find_login_rejection(("Please enter password between 6-20 characters.",), ()) == "bad_credentials"
+
+    # 2. Signup redirect detection (account does not exist)
+    signup_snap = PageSnapshot(
+        url="https://jobs.example/signup",
+        title="Sign Up | Example",
+        headings=("Create your account",),
+        alerts=(),
+        elements=(_el("e1", "input", "password", label="Create a password", form=0),),
+        text_lines=("Create your account", "Create a password"),
+    )
+    assert detect_signup_redirect(signup_snap, ("Create your account", "Create a password"), ())
+    trial_snap = PageSnapshot(
+        url="https://store.example/onboarding",
+        title="Get started",
+        headings=(),
+        alerts=(),
+        elements=(),
+        text_lines=("Start your free trial", "Create an account"),
+    )
+    assert detect_signup_redirect(trial_snap, ("Start your free trial", "Create an account"), ())
+    signed_in_snap = PageSnapshot(
+        url="https://store.example/dashboard",
+        title="Dashboard",
+        headings=("Create your account",),
+        alerts=(),
+        elements=(),
+        has_logout=True,
+    )
+    assert not detect_signup_redirect(signed_in_snap, ("Create your account",), ())
+
+    # 3. Invisible hidden CAPTCHA token must never trigger human pause (avoids 1s false-clear)
+    class _VisibleNoSleep:
+        is_headless = False
+
+        def wait(self, _ms: int) -> None:
+            raise AssertionError("must not pause on invisible hidden_captcha_token")
+
+    box = SecretBox()
+    box.register(SecretHandle.USERNAME, "pat_handle")
+    box.register(SecretHandle.EMAIL, "pat@mailbox.test")
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    flows_inv = SiteFlows(
+        session=_VisibleNoSleep(),  # type: ignore[arg-type]
+        target=_target("pinv", "auth.example"),
+        secret_box=box,
+        policy=RunPolicy(pause_on_captcha=True, captcha_wait_s=90.0),
+        record=lambda *_a, **_kw: None,
+    )
+    snap_inv = PageSnapshot(
+        url="https://auth.example/login",
+        title="Log in",
+        headings=("Log in",),
+        alerts=(),
+        elements=(),
+        http_status=400,
+        detected_captcha=None,
+        invisible_captcha="hidden_captcha_token",
+    )
+    assert (
+        flows_inv._wait_for_human_captcha_solve(
+            Phase.LOGIN, snap_inv, reason="captcha_after_submit:hidden_captcha_token", after_submit=True
+        )
+        is None
+    )
+
+    # 4. Identifier-step USERNAME -> EMAIL retry when site demands an email address
+    filled_handles: list[SecretHandle] = []
+
+    class _EmailRetrySession:
+        is_headless = True
+
+        def __init__(self) -> None:
+            self.step = 0
+            self.pw_len = 0
+
+        def goto(self, _url: str) -> int:
+            return 200
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> None:
+            return None
+
+        def click(self, _ref: str) -> None:
+            self.step += 1
+
+        def press_key(self, _key: str, _ref: str | None = None) -> None:
+            self.step += 1
+
+        def fill_secret(self, _ref: str, handle: SecretHandle, secret_box: SecretBox) -> int:
+            filled_handles.append(handle)
+            n = len(secret_box.get(handle))
+            if handle is SecretHandle.CURRENT_PASSWORD:
+                self.pw_len = n
+            return n
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            if self.step == 0:
+                return PageSnapshot(
+                    url="https://id.example/login",
+                    title="Log in",
+                    headings=("Log in",),
+                    alerts=(),
+                    elements=(
+                        _el("e1", "input", "text", name="username", label="User", form=0),
+                        _el("e2", "button", "submit", text="Continue", form=0),
+                    ),
+                )
+            if self.step == 1:
+                return PageSnapshot(
+                    url="https://id.example/login",
+                    title="Log in",
+                    headings=("Log in",),
+                    alerts=("Email address must contain text before and after an '@' symbol",),
+                    elements=(
+                        _el("e1", "input", "text", name="username", label="User", form=0),
+                        _el("e2", "button", "submit", text="Continue", form=0),
+                    ),
+                    text_lines=("Email address must contain text before and after an '@' symbol",),
+                )
+            if self.step == 2:
+                return PageSnapshot(
+                    url="https://id.example/login",
+                    title="Log in",
+                    headings=("Log in",),
+                    alerts=(),
+                    elements=(
+                        _el(
+                            "e1", "input", "password", name="password", label="Password", form=0, value_len=self.pw_len
+                        ),
+                        _el("e2", "button", "submit", text="Log in", form=0),
+                    ),
+                )
+            return PageSnapshot(
+                url="https://id.example/account",
+                title="Account",
+                headings=("Account",),
+                alerts=(),
+                elements=(_el("e1", "a", "", text="Sign out", href="/logout"),),
+                has_logout=True,
+            )
+
+    flows_retry = SiteFlows(
+        session=_EmailRetrySession(),  # type: ignore[arg-type]
+        target=_target("pretry", "id.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.5),
+        record=lambda *_a, **_kw: None,
+    )
+    res_retry = flows_retry.login(SecretHandle.CURRENT_PASSWORD)
+    assert res_retry.outcome is LoginOutcome.ACCEPTED
+    assert filled_handles[:3] == [SecretHandle.USERNAME, SecretHandle.EMAIL, SecretHandle.CURRENT_PASSWORD]
+
+    # 5. Secondary-email account notice -> UNSUPPORTED
+    class _StaticSnap:
+        is_headless = True
+
+        def __init__(self, snap: PageSnapshot) -> None:
+            self._snap = snap
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> None:
+            return None
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return self._snap
+
+    sec_snap = PageSnapshot(
+        url="https://avatar.example/login",
+        title="Log in",
+        headings=(),
+        alerts=(),
+        elements=(),
+        text_lines=("The submitted email is already linked to an existing Avatar account as a secondary email",),
+    )
+    flows_sec = SiteFlows(
+        session=_StaticSnap(sec_snap),  # type: ignore[arg-type]
+        target=_target("psec", "avatar.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.1),
+        record=lambda *_a, **_kw: None,
+    )
+    res_sec = flows_sec._await_password_step(Phase.LOGIN, (), ())
+    assert isinstance(res_sec, LoginResult)
+    assert res_sec.outcome is LoginOutcome.UNSUPPORTED
+
+    # 6. TargetClosedError detection and submit-input sibling label guard in DOM_SNAPSHOT_JS
+    class TargetClosedError(Exception):
+        pass
+
+    assert _is_target_closed_error(TargetClosedError("closed"))
+    assert _is_target_closed_error(RuntimeError("Target page, context or browser has been closed"))
+    assert not _is_target_closed_error(RuntimeError("Timeout 3000ms exceeded"))
+    assert "isButtonInput" in DOM_SNAPSHOT_JS
+
+    # 7. Dual heading ("Sign in or Create an account"), modal dialog_text login forms, and Cloudflare 525/526 gate
+    dual_snap = PageSnapshot(
+        url="https://retail.example/",
+        title="Example Store",
+        headings=("Sign in or Create an account",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "email", label="Email", form=0),
+            _el("e2", "input", "password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Continue", form=0),
+        ),
+    )
+    dual_form = find_login_form(dual_snap)
+    assert dual_form is not None and dual_form.password is not None and dual_form.password.ref == "e2"
+
+    modal_id_snap = PageSnapshot(
+        url="https://cinema.example/",
+        title="Cinema",
+        headings=(),
+        alerts=(),
+        dialog_open=True,
+        dialog_text="Log in to your member account",
+        elements=(
+            _el("e1", "input", "email", label="Email address", form=0, in_dialog=True),
+            _el("e2", "button", "submit", text="Continue", form=0, in_dialog=True),
+        ),
+    )
+    modal_form = find_login_form(modal_id_snap)
+    assert modal_form is not None and modal_form.identifier_first and modal_form.identifier is not None
+
+    modal_signup_snap = PageSnapshot(
+        url="https://cinema.example/",
+        title="Cinema",
+        headings=(),
+        alerts=(),
+        dialog_open=True,
+        dialog_text="Create your account to join rewards",
+        elements=(
+            _el("e1", "input", "email", label="Email address", form=0, in_dialog=True),
+            _el("e2", "button", "submit", text="Continue", form=0, in_dialog=True),
+        ),
+    )
+    assert find_login_form(modal_signup_snap) is None
+
+    cf_525 = PageSnapshot(
+        url="https://broken-ssl.example/",
+        title="SSL handshake failed",
+        headings=(),
+        alerts=(),
+        elements=(),
+        http_status=525,
+    )
+    gated_525 = flows_inv._gate(cf_525)
+    assert gated_525 is not None and gated_525.outcome is LoginOutcome.UNREACHABLE

@@ -140,6 +140,13 @@ class ActionFailed(RuntimeError):
     """A click or fill could not be carried out on the page."""
 
 
+def _is_target_closed_error(exc: BaseException) -> bool:
+    if "TargetClosed" in type(exc).__name__:
+        return True
+    msg = str(exc).lower()
+    return "target page, context or browser has been closed" in msg or "connection closed" in msg
+
+
 class BrowserSession(Protocol):
     """Protocol implemented by PlaywrightSession and test fakes."""
 
@@ -288,7 +295,11 @@ DOM_SNAPSHOT_JS = r"""
     const titleAttr = el.getAttribute('title') || '';
     if (titleAttr) return titleAttr;
     const tag = el.tagName.toLowerCase();
-    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+    const inputType = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : '';
+    const isButtonInput = tag === 'input' && (
+      inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image'
+    );
+    if ((tag === 'input' && !isButtonInput) || tag === 'select' || tag === 'textarea') {
       const prev = el.previousElementSibling;
       if (prev && !prev.matches('input, button, select, textarea')) {
         const pt = (prev.innerText || prev.textContent || '').replace(/\s+/g, ' ').trim();
@@ -998,6 +1009,8 @@ class PlaywrightSession:
         except ActionFailed:
             raise
         except Exception as exc:  # noqa: BLE001
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
             raise ActionFailed(f"stale_ref:{ref}") from exc
         return locator
 
@@ -1078,12 +1091,16 @@ class PlaywrightSession:
         try:
             locator.click(timeout=3_000)
         except Exception as first:  # noqa: BLE001
+            if _is_target_closed_error(first):
+                raise BrowserTransientError(f"browser_target_closed:{type(first).__name__}") from None
             if "Timeout" not in str(first):
                 raise ActionFailed(f"click_failed:{type(first).__name__}") from None
             # Resolved but covered (cookie wall, sticky header, animation): click the element itself.
             try:
                 locator.dispatch_event("click", timeout=2_000)
             except Exception as second:  # noqa: BLE001
+                if _is_target_closed_error(second):
+                    raise BrowserTransientError(f"browser_target_closed:{type(second).__name__}") from None
                 raise ActionFailed(f"click_blocked:{type(second).__name__}") from None
         self._after_action()
 
@@ -1154,6 +1171,8 @@ class PlaywrightSession:
                 pass
             return filled_len
         except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value; never re-raise them
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
 
     def fill_text(self, ref: str, value: str) -> int:
@@ -1218,6 +1237,8 @@ class PlaywrightSession:
                 pass
             return filled_len
         except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
 
     def screenshot_captcha(self) -> bytes | None:
