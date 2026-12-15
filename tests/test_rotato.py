@@ -3931,6 +3931,8 @@ def test_sign_in_located_on_autofill_blocking_form_and_dead_sign_in_link() -> No
         url="https://account.shop.example/",
         title="Sign in",
     )
+    from urllib.parse import urlsplit
+
     visited: list[str] = []
     clicks: list[str] = []
 
@@ -3951,7 +3953,7 @@ def test_sign_in_located_on_autofill_blocking_form_and_dead_sign_in_link() -> No
             clicks.append(ref)  # the click is accepted but the tab stays where it is
 
         def snapshot(self, _box: SecretBox) -> PageSnapshot:
-            return signin if visited[-1].startswith("https://account.shop.example") else home
+            return signin if urlsplit(visited[-1]).hostname == "account.shop.example" else home
 
     target = AccountTarget(
         item_id="dead-link-1",
