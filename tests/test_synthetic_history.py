@@ -122,3 +122,26 @@ def test_history(case, monkeypatch):
         assert run.reason.startswith(case.reason), run.reason
         assert site.change_requests == 0
         assert "staged_password" not in run.item
+
+
+def test_slow_login_without_aria_busy_succeeds(monkeypatch):
+    """F3 regression: a slow (4.5s) login redirect without aria-busy must still succeed, not exit early."""
+    case = Case(STALE, 4500, "plain")
+
+    class _QuietRouter(HistoryRouter):
+        def _busy_script(self):
+            return ""
+
+    site = VirtualSite("quiet-slow.test", selftest.USERNAME, selftest.OLD_PASSWORD, layout="plain")
+    monkeypatch.setattr(selftest, "VirtualRouter", lambda sites: _QuietRouter(sites, case))
+    scenario = selftest.Scenario(
+        "history-quiet-slow",
+        site,
+        AccountState.COMPLETED_PASSWORD_ROTATED,
+        "slow login without aria-busy",
+        expect_changed=True,
+        max_logins=2,
+    )
+    run = selftest.run_scenario(scenario, planner=None)
+    assert run.ok, run.problems
+    assert site.login_attempts == 2 and site.change_requests == 1

@@ -301,7 +301,9 @@ class UpliftHarness:
                     if limit is not None and len(work_items) >= limit:
                         break
                     if resume:
-                        needed, why = self.state.needs_processing(target.item_id, self.policy)
+                        needed, why = self.state.needs_processing(
+                            target.item_id, self.policy, current_domain=target.registrable_domain
+                        )
                         if not needed:
                             already_done += 1
                             progress(idx, f"[{idx}/{total}] {target.registrable_domain} ({why})")
@@ -339,23 +341,38 @@ class UpliftHarness:
                                     return
                                 if stop_event.is_set():
                                     return
+                                with state_lock:
+                                    done_before = completed_count
                                 progress(
-                                    completed_count,
+                                    done_before,
                                     f"[{idx}/{total}] {target.registrable_domain}: working...",
                                 )
                                 result = self.process_account(run_id, target)
+                                need_dep_check = False
                                 with state_lock:
                                     results.append(result)
                                     completed_count += 1
                                     done_now = completed_count
                                     if halt_reason is None:
-                                        maybe_halt = self._breaker_check(result, breaker)
+                                        maybe_halt, need_dep_check = self._breaker_check_locked(result, breaker)
                                         if maybe_halt:
                                             halt_reason = maybe_halt
                                             stop_event.set()
+                                if need_dep_check and not stop_event.is_set():
+                                    problems = self._lightweight_dependency_check()
+                                    if problems:
+                                        with state_lock:
+                                            if halt_reason is None:
+                                                halt_reason = "dependency_down:" + "; ".join(problems)
+                                                stop_event.set()
                                 progress(
                                     done_now, f"[{idx}/{total}] {target.registrable_domain} -> {result.state.value}"
                                 )
+                        except BaseException as exc:  # noqa: BLE001 - never silently drop a crashed worker
+                            with state_lock:
+                                if halt_reason is None:
+                                    halt_reason = f"worker_error:{type(exc).__name__}"
+                                    stop_event.set()
                         finally:
                             ct = getattr(self.browser_factory, "close_thread", None)
                             if callable(ct):
@@ -367,8 +384,15 @@ class UpliftHarness:
                     ]
                     for t in threads:
                         t.start()
-                    for t in threads:
-                        t.join()
+                    try:
+                        for t in threads:
+                            t.join()
+                    except BaseException:
+                        # Stop and drain worker threads before finally closes StateStore/VaultAdapter.
+                        stop_event.set()
+                        for t in threads:
+                            t.join(timeout=10.0)
+                        raise
         finally:
             self.state.finish_run(run_id, halt_reason=halt_reason)
             closer = getattr(self.browser_factory, "close", None)
@@ -383,36 +407,60 @@ class UpliftHarness:
             already_done=already_done,
         )
 
-    def _breaker_check(self, result: AccountResult, breaker: _Breaker) -> str | None:
-        """Decide whether the batch must stop. Ordinary per-site failures never stop it."""
+    def _lightweight_dependency_check(self) -> list[str]:
+        """Check shared dependencies (vault, network, planner) without holding locks or spawning browsers."""
+        problems: list[str] = []
+        ok, detail = self.vault.health()
+        if not ok:
+            problems.append(f"vault: {detail}")
+        if self.llm is not None:
+            ok, detail = self.llm.health()
+            if not ok:
+                problems.append(f"llm: {detail}")
+        if not self.network_check():
+            problems.append("network: cannot reach the internet")
+        return problems
+
+    def _breaker_check_locked(self, result: AccountResult, breaker: _Breaker) -> tuple[str | None, bool]:
+        """Update breaker counters fast under state_lock; return (halt_reason, needs_dependency_check)."""
         if result.failure_class is FailureClass.SAFETY:
             if result.state is not AccountState.NEEDS_HUMAN_RECOVERY:
-                return f"secret_leak_guard:{result.item_id}"
+                return f"secret_leak_guard:{result.item_id}", False
             if self.policy.halt_on_needs_human_recovery:
-                return f"safety:{result.item_id}:{result.reason}"
+                return f"safety:{result.item_id}:{result.reason}", False
+        need_dep_check = False
         if result.failure_class is FailureClass.SYSTEMIC:
             breaker.systemic += 1
-            problems = self.preflight()
-            if problems:
-                return "dependency_down:" + "; ".join(problems)
+            need_dep_check = True
             if breaker.systemic >= self.policy.max_consecutive_failures:
-                return f"systemic_failures:{breaker.systemic} in a row, last: {result.reason}"
+                return f"systemic_failures:{breaker.systemic} in a row, last: {result.reason}", False
         else:
             breaker.systemic = 0
         if result.state is AccountState.STAGED_UNVERIFIED:
             breaker.unverified += 1
             if breaker.unverified >= self.policy.max_unverified_per_run:
-                return f"unverified_changes:{breaker.unverified} this run"
+                return f"unverified_changes:{breaker.unverified} this run", False
         if result.state is AccountState.SKIPPED_LOCKED_OUT:
             breaker.lockouts += 1
             if breaker.lockouts >= self.policy.max_lockouts_per_run:
-                return f"lockout:{result.item_id}:{result.reason}"
+                return f"lockout:{result.item_id}:{result.reason}", False
         if result.state is AccountState.SKIPPED_LOGIN_REJECTED:
             breaker.rejected += 1
             if breaker.rejected >= self.policy.max_consecutive_rejections:
-                return f"consecutive_login_rejections:{breaker.rejected}"
+                return f"consecutive_login_rejections:{breaker.rejected}", False
         elif result.signed_in:
             breaker.rejected = 0
+        return None, need_dep_check
+
+    def _breaker_check(self, result: AccountResult, breaker: _Breaker) -> str | None:
+        """Decide whether the batch must stop. Ordinary per-site failures never stop it."""
+        halt, need_dep_check = self._breaker_check_locked(result, breaker)
+        if halt is not None:
+            return halt
+        if need_dep_check:
+            problems = self.preflight()
+            if problems:
+                return "dependency_down:" + "; ".join(problems)
         return None
 
     def probe(

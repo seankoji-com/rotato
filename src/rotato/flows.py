@@ -319,7 +319,12 @@ class SiteFlows:
             self.record(phase.value, "captcha_llm", "answered", f"attempt={attempt} len={len(answer)}")
             form = find_login_form(snapshot)
             anchor = (form.identifier or form.password) if form is not None else None
-            embedded = anchor is not None and target.form >= 0 and anchor.form >= 0 and target.form == anchor.form
+            shares_password_form = target.form >= 0 and any(
+                el.kind == "password" and not el.disabled and el.form == target.form for el in snapshot.elements
+            )
+            embedded = (
+                anchor is not None and target.form >= 0 and anchor.form >= 0 and target.form == anchor.form
+            ) or shares_password_form
             if embedded:
                 # The CAPTCHA field lives inside the login form and is validated on submit.
                 # Leave it filled and let the normal form flow continue; do not submit early.
@@ -884,8 +889,8 @@ class SiteFlows:
         deadline = started + self.policy.login_result_timeout_s
         busy_cap = started + max(self.policy.login_result_timeout_s, self.policy.busy_wait_cap_s)
         totp_used = False
+        post_submit_captcha_tried = False
         weak_polls = 0
-        static_form_polls = 0
         last_reason = "no_response_after_submit"
         while True:
             snapshot = self._look(1800)
@@ -897,22 +902,57 @@ class SiteFlows:
                 )
             if snapshot.detected_error_page:
                 return LoginResult(LoginOutcome.UNKNOWN, "browser_error_page_after_submit", submitted=True)
-            if snapshot.detected_captcha:
-                cleared = self._resolve_captcha(
-                    phase, snapshot, reason=f"captcha_after_submit:{snapshot.detected_captcha}", after_submit=True
-                )
-                if cleared is not None:
-                    deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
-                    continue
-                return LoginResult(
-                    LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.detected_captcha}", submitted=True
-                )
             fresh_lines = new_lines(before_lines, snapshot.text_lines)
             fresh_notices = new_lines(before_notices, snapshot.alerts)
             form = find_login_form(snapshot, expect_password_step=expect_password_step)
             rejection = find_login_rejection(fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "lockout", submitted=True, totp_used=totp_used)
+            if form is not None and rejection:
+                return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
+            if snapshot.detected_captcha:
+                captcha_input = find_captcha_input(snapshot)
+                embedded_on_login = (
+                    form is not None
+                    and captcha_input is not None
+                    and captcha_input.form >= 0
+                    and (
+                        (
+                            (form.identifier or form.password) is not None
+                            and captcha_input.form == (form.identifier or form.password).form
+                        )
+                        or any(
+                            el.kind == "password" and not el.disabled and el.form == captcha_input.form
+                            for el in snapshot.elements
+                        )
+                    )
+                )
+                # After submitting login once, an embedded login-form CAPTCHA cannot be re-submitted
+                # without spending another password attempt. Only solve standalone post-submit walls
+                # (or pause for a human), and never loop repeatedly on the same challenge.
+                if embedded_on_login:
+                    cleared = self._wait_for_human_captcha_solve(
+                        phase,
+                        snapshot,
+                        reason=f"captcha_after_submit:{snapshot.detected_captcha}",
+                        after_submit=True,
+                    )
+                elif not post_submit_captcha_tried:
+                    post_submit_captcha_tried = True
+                    cleared = self._resolve_captcha(
+                        phase,
+                        snapshot,
+                        reason=f"captcha_after_submit:{snapshot.detected_captcha}",
+                        after_submit=True,
+                    )
+                else:
+                    cleared = None
+                if cleared is not None:
+                    deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
+                    continue
+                return LoginResult(
+                    LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.detected_captcha}", submitted=True
+                )
             if snapshot.detected_mfa_challenge and not (snapshot.has_logout and not before_has_logout):
                 if totp is not None and not totp_used and self._answer_totp(phase, snapshot, totp):
                     totp_used = True
@@ -961,15 +1001,6 @@ class SiteFlows:
                     )
                 last_reason = "sign_in_form_still_showing"
                 weak_polls = 0
-                if (
-                    not snapshot.page_busy
-                    and snapshot.url.split("#", 1)[0] == before_url.split("#", 1)[0]
-                    and not fresh_lines
-                    and not fresh_notices
-                ):
-                    static_form_polls += 1
-                else:
-                    static_form_polls = 0
             elif rejection:
                 # Identifier-first sites often bounce back to step 1 with an explicit rejection notice.
                 if not snapshot.has_logout and find_login_form(snapshot, expect_password_step=False) is not None:
@@ -977,9 +1008,7 @@ class SiteFlows:
                 # Contradictory evidence (rejection notice present while login form is absent): never accept.
                 last_reason = f"contradictory_rejection_without_form:{rejection}"
                 weak_polls = 0
-                static_form_polls = 0
             else:
-                static_form_polls = 0
                 if (snapshot.http_status or 0) >= 500 and not snapshot.has_logout:
                     return LoginResult(
                         LoginOutcome.UNREACHABLE,
@@ -1005,15 +1034,21 @@ class SiteFlows:
                         self.landing_url = snapshot.url
                         return LoginResult(LoginOutcome.ACCEPTED_WEAK, "form_gone_no_complaint", True, totp_used)
                 last_reason = "no_sign_in_form_but_no_proof"
-            early_static_exit = static_form_polls >= 3 and (time.monotonic() - started) >= 3.5
-            if time.monotonic() > deadline or early_static_exit:
+            if time.monotonic() > deadline:
                 if form is not None and snapshot.invisible_captcha:
-                    cleared = self._resolve_captcha(
-                        phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
+                    cleared = (
+                        self._resolve_captcha(
+                            phase,
+                            snapshot,
+                            reason=f"captcha_after_submit:{snapshot.invisible_captcha}",
+                            after_submit=True,
+                        )
+                        if not post_submit_captcha_tried
+                        else None
                     )
+                    post_submit_captcha_tried = True
                     if cleared is not None:
                         deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
-                        static_form_polls = 0
                         continue
                     return LoginResult(
                         LoginOutcome.CAPTCHA,

@@ -246,7 +246,9 @@ class StateStore:
                 )
                 self._conn.commit()
 
-    def needs_processing(self, item_id: str, policy: RunPolicy) -> tuple[bool, str]:
+    def needs_processing(
+        self, item_id: str, policy: RunPolicy, *, current_domain: str | None = None
+    ) -> tuple[bool, str]:
         """Should this run touch the account? Returns (yes/no, why)."""
         with self._lock:
             row = self.get_account_row(item_id)
@@ -260,6 +262,16 @@ class StateStore:
                         return False, f"{state.value}: totp reconciliation limit reached"
                     return True, "reconcile_totp"
                 return False, f"already {state.value}"
+            if state is AccountState.DOMAIN_UPDATED and current_domain:
+                recorded_domain = str(row.get("registrable_domain") or "").lower()
+                if recorded_domain and current_domain.lower() != recorded_domain:
+                    self._conn.execute(
+                        "UPDATE accounts SET registrable_domain = ?, state = ?, attempt_count = 0, updated_at = ? "
+                        "WHERE item_id = ?",
+                        (current_domain.lower(), AccountState.PENDING.value, _utc_now(), item_id),
+                    )
+                    self._conn.commit()
+                    return True, "domain_updated_recheck"
             if state in _ENGINE_INDEPENDENT:
                 return False, f"already {state.value}"
             if state is AccountState.NEEDS_HUMAN_RECOVERY:

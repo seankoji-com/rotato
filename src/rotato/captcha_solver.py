@@ -187,13 +187,21 @@ class LocalModelCaptchaSolver:
                 if answer:
                     return answer
                 # The endpoint answered but gave nothing usable (empty, "UNSOLVED",
-                # or stripped to nothing). Log what it actually returned so a failed
-                # solve can be diagnosed without re-running under a debugger.
+                # or stripped to nothing). Log only safe classification metadata so
+                # echoed page text (e.g. a visible email) can never bypass SecretBox.
+                stripped = raw.strip()
+                if not stripped:
+                    outcome = "empty"
+                elif stripped.upper() == "UNSOLVED":
+                    outcome = "unsolved"
+                else:
+                    outcome = "sanitized_empty"
                 logger.warning(
-                    "captcha solver (%s%s): unusable model answer %r",
+                    "captcha solver (%s%s): unusable model answer (%s, raw_len=%d)",
                     kind or "unknown",
                     " via image" if with_image is not None else " text-only",
-                    raw[:160],
+                    outcome,
+                    len(raw),
                 )
                 return None
             except CaptchaSolverError:

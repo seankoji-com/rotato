@@ -663,8 +663,15 @@ REAUTH_PROMPT_RE = re.compile(
     r"enter your current password|unlock)\b",
     re.I,
 )
-SETTINGS_CONTEXT_RE = re.compile(
-    r"\b(settings|options|preferences|account|profile|security|web\s?ui|authentication)\b", re.I
+ACCOUNT_SETTINGS_CONTEXT_RE = re.compile(
+    r"\b(account|profile|security|web\s?ui|authentication|login|user\s+settings|change\s+password)\b", re.I
+)
+UNRELATED_PASSWORD_RE = re.compile(
+    r"\b(smtp|mail|e-?mail|imap|pop3|wi-?fi|wlan|ssid|wireless|proxy|socks|vpn|ftp|sftp|ssh|smb|nfs|"
+    r"database|db|sql|mysql|postgres|redis|ldap|kerberos|keystore|cert(?:ificate)?|pfx|p12|"
+    r"encrypt(?:ion)?|backup|archive|zip|pdf|master|vault|wallet|router|modem|hotspot|"
+    r"camera|rtsp|ddns|torrent|tracker|rpc|api|webhook|token|secret)\b",
+    re.I,
 )
 
 
@@ -690,9 +697,10 @@ def find_change_form(snapshot: PageSnapshot, *, authenticated: bool = False) -> 
             mapped = _map_change_fields(ordered_group)
             if mapped is None and authenticated and not looks_like_public_auth and len(ordered_group) == 1:
                 # Authenticated settings/options dialog with a single bare "Password" box + "Save"/"Update" submit
-                # (common in admin panels and self-hosted web UIs). Never accept login/re-auth prompts.
+                # (common in admin panels and self-hosted web UIs). Never accept login/re-auth prompts or
+                # unrelated service passwords (SMTP, Wi-Fi, proxy, database, etc.).
                 lone = ordered_group[0]
-                if password_role(lone) is None:
+                if password_role(lone) is None and not UNRELATED_PASSWORD_RE.search(lone.descriptor):
                     members = _group_members(scope, lone)
                     submit = pick_submit(
                         members,
@@ -706,7 +714,7 @@ def find_change_form(snapshot: PageSnapshot, *, authenticated: bool = False) -> 
                         submit is not None
                         and SETTINGS_SAVE_RE.search(submit.descriptor)
                         and not LOGIN_TEXT_RE.search(submit.descriptor)
-                        and SETTINGS_CONTEXT_RE.search(context_blob)
+                        and ACCOUNT_SETTINGS_CONTEXT_RE.search(context_blob)
                         and not REAUTH_PROMPT_RE.search(context_blob)
                     ):
                         return ChangeForm(new=lone, current=None, confirm=None, submit=submit)
@@ -781,7 +789,7 @@ def extract_password_max_length(snapshot: PageSnapshot) -> int:
     for line in lines:
         if not line or len(line) > 260:
             continue
-        if not re.search(r"password|char", line, re.I):
+        if not re.search(r"pass(?:word|phrase|code)", line, re.I):
             continue
         for match in PASSWORD_MAX_LEN_RE.finditer(line):
             raw = match.group(1) or match.group(2)

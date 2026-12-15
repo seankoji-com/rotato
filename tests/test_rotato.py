@@ -3223,3 +3223,120 @@ def test_five_concrete_form_fixes() -> None:
     )
     res_ergo = f_ergo._await_login_result(Phase.LOGIN, snap_ergo.url, (), (), False, None, expect_password_step=False)
     assert res_ergo.outcome is LoginOutcome.NOT_FOUND
+
+
+def test_pr4_review_fixes_unrelated_passwords_max_len_parking_domain_recheck_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR #4 review fixes: F2 unrelated lone passwords, F4 parking/IdP/re-admit, F6 max-len, F7 worker error, F8 CLI."""
+    import argparse
+
+    from rotato.classify import extract_password_max_length
+    from rotato.cli import _captcha_solver
+    from rotato.config import RotatoConfig
+    from rotato.scope import is_safe_redirect_domain_update
+
+    # F2: Lone password inputs on non-account settings pages (SMTP, Wi-Fi, Proxy, Database) MUST be refused.
+    for label in ("SMTP password", "Wi-Fi password", "Proxy password", "Database password"):
+        snap_other = PageSnapshot(
+            url="https://nas.example/settings/notifications",
+            title="Settings",
+            headings=("Email notifications",),
+            alerts=(),
+            elements=(
+                _el("e1", "input", "password", label=label, name="secret_pw", form=0),
+                _el("e2", "button", "submit", text="Save", form=0),
+            ),
+            has_logout=True,
+            text_lines=("Settings", "Email notifications", label),
+        )
+        assert find_change_form(snap_other, authenticated=True) is None, label
+
+    # F4: Domain parking marketplaces & missing multi-tenant IdPs MUST be refused by is_safe_redirect_domain_update.
+    for blocked in (
+        "https://www.hugedomains.com/domain_profile.cfm?d=old.com",
+        "https://sedo.com/search/details/?domain=old.com",
+        "https://dan.com/buy-domain/old.com",
+        "https://tenant.ciamlogin.com/oauth2/authorize",
+        "https://login.windows.net/common/oauth2",
+        "https://acme.my.salesforce.com/",
+        "https://www.paypal.com/signin",
+        "https://www.amazon.com/ap/signin",
+        "https://login.yahoo.com/",
+    ):
+        assert not is_safe_redirect_domain_update(blocked).allowed, blocked
+
+    # F4: StateStore.needs_processing re-admits DOMAIN_UPDATED once re-discover updates the target's domain.
+    store = StateStore(tmp_path / "recheck_state")
+    try:
+        old_target = _target("du-1", "oldbrand.example")
+        store.seed_targets([old_target])
+        store.update_account(old_target.item_id, state=AccountState.DOMAIN_UPDATED, reason="domain_updated")
+        policy = RunPolicy()
+        needed_same, _ = store.needs_processing("du-1", policy, current_domain="oldbrand.example")
+        assert not needed_same
+        needed_new, why_new = store.needs_processing("du-1", policy, current_domain="newbrand.example")
+        assert needed_new and why_new == "domain_updated_recheck"
+    finally:
+        store.close()
+
+    # F6: extract_password_max_length must ignore unrelated field limits (e.g. display name).
+    snap_name_limit = PageSnapshot(
+        url="https://app.example/settings/profile",
+        title="Profile",
+        headings=("Edit profile",),
+        alerts=(),
+        elements=(),
+        text_lines=("Display name: up to 12 characters", "Bio: max 80 characters"),
+    )
+    assert extract_password_max_length(snap_name_limit) == 0
+
+    # F7: Worker crash inside parallel pool sets halt_reason instead of dying silently.
+    store_w = StateStore(tmp_path / "worker_err_state")
+    try:
+        targets = [_target("w1", "a.example"), _target("w2", "b.example")]
+
+        class _CrashFlows:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def login(self, *_a: Any, **_kw: Any) -> LoginResult:
+                raise RuntimeError("boom")
+
+        vault = InMemoryVault(
+            {t.item_id: {"username": "pat", "email": "pat@mailbox.test", "password": OLD} for t in targets}
+        )
+        harness = UpliftHarness(
+            vault=vault,
+            state=store_w,
+            browser_factory=FakeFactory({}),
+            policy=RunPolicy(workers=2, headless=True),
+            flows_factory=_CrashFlows,
+            network_check=lambda: True,
+        )
+        # Monkeypatch process_account to raise an unhandled error outside its internal try/except.
+        harness.process_account = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("unexpected_worker_crash"))  # type: ignore[method-assign]
+        batch = harness.run_batch(targets, resume=False)
+        assert batch.halted and batch.halt_reason == "worker_error:RuntimeError"
+    finally:
+        store_w.close()
+
+    # F8: _captcha_solver honors --llm-url fallback and warns stderr on untrusted endpoint.
+    args_ok = argparse.Namespace(
+        no_llm=False,
+        no_llm_captcha=False,
+        captcha_model=None,
+        captcha_url=None,
+        llm_url="http://127.0.0.1:8088/v1",
+        model="qwen2.5:14b",
+        llm_key_file=None,
+        trusted_llm_host=None,
+        allow_remote_llm=False,
+        allow_paid_models=False,
+    )
+    solver = _captcha_solver(args_ok, RotatoConfig())
+    assert solver is not None and solver.base_url == "http://127.0.0.1:8088/v1"
+
+    args_bad = argparse.Namespace(**{**vars(args_ok), "captcha_url": "https://untrusted.example/v1"})
+    assert _captcha_solver(args_bad, RotatoConfig()) is None
+    assert "CAPTCHA handoff disabled" in capsys.readouterr().err

@@ -22,7 +22,7 @@ from rotato.captcha_solver import (
     _sanitize_answer,
 )
 from rotato.classify import captcha_challenge_hint, find_captcha_input
-from rotato.flows import SiteFlows
+from rotato.flows import LoginOutcome, SiteFlows
 from rotato.models import (
     AccountTarget,
     PageElement,
@@ -126,6 +126,9 @@ class FakeCaptchaSession:
 
     def press_key(self, key: str, ref: str | None = None) -> None:
         self.pressed.append((key, ref))
+
+    def settle(self, timeout_ms: int = 6000) -> None:
+        return None
 
     def screenshot_captcha(self) -> bytes | None:
         return b"\x89PNG-fake"
@@ -307,18 +310,20 @@ def test_solver_unsolved_image_falls_through_to_hint_only() -> None:
 
 
 def test_solver_logs_unusable_model_answer(caplog: pytest.LogCaptureFixture) -> None:
-    # An empty completion is not an exception, but it must not be silent: the
-    # raw answer is logged so a failed solve can be diagnosed after the fact.
+    # An empty/unusable completion logs safe classification metadata without echoing raw model text.
     http = FakeHttpSession(
         [
-            FakeResponse(200, {"choices": [{"message": {"content": ""}}]}),
-            FakeResponse(200, {"choices": [{"message": {"content": ""}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": "UNSOLVED"}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": '""'}}]}),
         ]
     )
     solver = _solver(http)
     with caplog.at_level(logging.WARNING, logger="rotato.captcha_solver"):
         assert solver.solve(b"\x89PNG-fake", hint="Type the characters shown") is None
     assert "unusable model answer" in caplog.text
+    assert "unsolved" in caplog.text
+    assert "sanitized_empty" in caplog.text
+    assert "raw_len=" in caplog.text
 
 
 def test_solver_raises_descriptive_error_on_unexpected_shape() -> None:
@@ -527,3 +532,112 @@ def test_gate_exempt_only_when_answer_field_holds_text() -> None:
     gated = flows._gate(empty)
     assert gated is not None and gated.reason.startswith("captcha:")
     assert flows._gate(filled) is None
+
+
+def test_await_login_result_embedded_captcha_with_rejection_does_not_loop() -> None:
+    # F1: After submit, a login form showing both bad-credentials rejection and a fresh
+    # embedded CAPTCHA must return REJECTED immediately with 0 solver calls (never loop).
+    rejected_snap = PageSnapshot(
+        url="https://site.example/login",
+        title="Sign in",
+        headings=("Sign in",),
+        alerts=("Invalid email or password",),
+        elements=(
+            _el("e1", typ="email", label="Email", name="username", form=0),
+            _el("e2", typ="password", label="Password", name="password", form=0),
+            _el("e3", typ="text", label="Type the characters", name="captcha", form=0),
+            _el("e4", tag="button", typ="submit", label="Sign in", text="Sign in", kind="submit", form=0),
+        ),
+        text_lines=("Sign in", "Invalid email or password", "Type the characters shown"),
+        detected_captcha="recaptcha",
+    )
+    session = FakeCaptchaSession([rejected_snap])
+    solver = ScriptedSolver("wxyz")
+    flows, _ = _flows(session, solver=solver, policy=RunPolicy(login_result_timeout_s=1.0))
+    res = flows._await_login_result(Phase.LOGIN, "https://site.example/login", (), (), False, None)
+    assert res.outcome is LoginOutcome.REJECTED
+    assert solver.calls == []
+    assert session.filled == []
+
+    # F1: Without a rejection notice, a reloaded embedded CAPTCHA after submit returns CAPTCHA
+    # without spinning on the solver or pressing Enter on the login form.
+    reload_snap = _login_form_snapshot(captcha_value_len=0)
+    session2 = FakeCaptchaSession([reload_snap])
+    solver2 = ScriptedSolver("wxyz")
+    flows2, _ = _flows(session2, solver=solver2, policy=RunPolicy(login_result_timeout_s=1.0))
+    res2 = flows2._await_login_result(Phase.LOGIN, "https://site.example/login", (), (), False, None)
+    assert res2.outcome is LoginOutcome.CAPTCHA
+    assert solver2.calls == []
+    assert session2.pressed == []
+
+
+def test_screenshot_captcha_calls_evaluate_handle_without_timeout_and_disposes() -> None:
+    # M1: Playwright's Page.evaluate_handle does not accept timeout=; handle must also be disposed.
+    from rotato.browser import PlaywrightSession
+
+    disposed = False
+
+    class _FakeElement:
+        def screenshot(self, *, timeout: int = 5000) -> bytes:
+            return b"\x89PNG-ok"
+
+    class _FakeHandle:
+        def as_element(self) -> Any:
+            return _FakeElement()
+
+        def dispose(self) -> None:
+            nonlocal disposed
+            disposed = True
+
+    class _StrictPage:
+        def evaluate_handle(self, expression: str, arg: Any = None) -> Any:
+            assert "el.tagName === 'FORM'" in expression
+            assert 'input[type="password"]' in expression
+            return _FakeHandle()
+
+    sess = object.__new__(PlaywrightSession)
+    sess._page = _StrictPage()  # type: ignore[assignment]
+    assert sess.screenshot_captcha() == b"\x89PNG-ok"
+    assert disposed is True
+
+
+def test_fill_text_refuses_http_form_action_and_password_field() -> None:
+    # M1: fill_text enforces the same HTTPS form_action check and refuses password inputs.
+    from rotato.browser import PlaywrightSession, SecretFillRefused
+
+    def _make_sess(meta: dict[str, str]) -> PlaywrightSession:
+        sess = object.__new__(PlaywrightSession)
+        sess._pinned_domain = "shop.example"
+        sess._extra_allowed = ()
+        sess._extra_denied = ()
+        sess._local = None
+        sess._blocked = []
+        sess._blocked_urls = []
+        sess._dialog_messages = []
+        sess._last_status = 200
+
+        class _Page:
+            url = "https://shop.example/login"
+
+        class _Frame:
+            url = "https://shop.example/login"
+
+        class _Loc:
+            def evaluate(self, _expr: str, timeout: int = 3000) -> dict[str, str]:
+                return meta
+
+            def fill(self, _val: str, timeout: int = 5000) -> None:
+                raise AssertionError("fill() must not be called")
+
+        sess._page = _Page()  # type: ignore[assignment]
+        sess._frames = {"": _Frame()}  # type: ignore[assignment]
+        sess._locator = lambda _ref: _Loc()  # type: ignore[assignment]
+        return sess
+
+    with pytest.raises(SecretFillRefused, match="insecure_or_disallowed_form_action"):
+        _make_sess({"tag": "input", "type": "text", "formAction": "http://shop.example/login"}).fill_text("e1", "abc")
+
+    with pytest.raises(SecretFillRefused, match="non_secret_into_password_field"):
+        _make_sess({"tag": "input", "type": "password", "formAction": "https://shop.example/login"}).fill_text(
+            "e1", "abc"
+        )

@@ -138,29 +138,8 @@ class BrowserSession(Protocol):
     def screenshot_captcha(self) -> bytes | None: ...
     def press_key(self, key: str, ref: str | None = None) -> None: ...
     @property
-    def is_headless(self) -> bool:
-        return self._is_headless
-
-    def bring_to_front(self) -> None:
-        """Surface the visible browser window when human assistance (e.g. solving a CAPTCHA) is needed."""
-        if self._is_headless:
-            return
-        try:
-            cdp = self._context.new_cdp_session(self._page)
-            try:
-                win = cdp.send("Browser.getWindowForTarget")
-                win_id = win.get("windowId")
-                if win_id is not None:
-                    cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
-            finally:
-                cdp.detach()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._page.bring_to_front()
-        except Exception:  # noqa: BLE001
-            pass
-
+    def is_headless(self) -> bool: ...
+    def bring_to_front(self) -> None: ...
     def wait(self, ms: int = 1500) -> None: ...
     def close(self) -> None: ...
 
@@ -1054,7 +1033,11 @@ class PlaywrightSession:
     def click(self, ref: str) -> None:
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            raise NavigationBlocked(
+                f"redirected_off_domain:{off.registrable_domain}",
+                off.registrable_domain,
+                str(getattr(self._page, "url", "") or ""),
+            )
         locator = self._locator(ref)
         self._check_submit_destination(locator, include_default_submit=False)
         try:
@@ -1138,7 +1121,7 @@ class PlaywrightSession:
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
 
     def fill_text(self, ref: str, value: str) -> int:
-        """Type non-secret text (e.g. a CAPTCHA answer) under the same domain guards as fill_secret."""
+        """Type non-secret text (e.g. a CAPTCHA answer) under the same domain and HTTPS guards as fill_secret."""
         if self._check_committed_url() is not None:
             raise SecretFillRefused("page_outside_account_domains")
         page_url = str(getattr(self._page, "url", "") or "")
@@ -1150,6 +1133,40 @@ class PlaywrightSession:
         if not frame_decision.allowed:
             raise SecretFillRefused(f"insecure_or_disallowed_frame:{frame_decision.reason}")
         locator = self._locator(ref)
+        try:
+            meta = locator.evaluate(
+                """el => {
+                  let formAction = '';
+                  const f = el.form;
+                  if (f && f.getAttribute) {
+                    const raw = f.getAttribute('action');
+                    if (raw) {
+                      const t = raw.trim();
+                      if (t && !t.startsWith('#') && !/^javascript:/i.test(t)) {
+                        try { formAction = new URL(t, f.ownerDocument.baseURI).href; } catch { formAction = t; }
+                      }
+                    }
+                  }
+                  return {
+                    tag: el.tagName.toLowerCase(),
+                    type: (el.getAttribute('type') || 'text').toLowerCase(),
+                    formAction,
+                  };
+                }""",
+                timeout=3_000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ActionFailed(f"element_gone:{type(exc).__name__}") from None
+        form_action = str(meta.get("formAction", "") or "").strip()
+        if form_action:
+            action_decision = self._decide(form_action, require_https=True)
+            if not action_decision.allowed:
+                raise SecretFillRefused(f"insecure_or_disallowed_form_action:{action_decision.reason}")
+        tag, typ = str(meta.get("tag", "")), str(meta.get("type", ""))
+        if tag not in {"input", "textarea"}:
+            raise SecretFillRefused(f"not_a_text_field:{tag}")
+        if tag == "input" and typ == "password":
+            raise SecretFillRefused("non_secret_into_password_field")
         self._secrets_filled = True
         try:
             locator.fill(value, timeout=5_000)
@@ -1165,10 +1182,10 @@ class PlaywrightSession:
     def screenshot_captcha(self) -> bytes | None:
         """PNG bytes of the visible CAPTCHA widget, or None when no widget is on screen.
 
-        Looks for a CAPTCHA iframe, then a CAPTCHA image/canvas, then any
-        element whose class or id advertises a captcha/challenge. The first
-        visible match within the viewport wins; element screenshots handle
-        scrolling, so no clip math is needed.
+        Looks for a CAPTCHA iframe, then a CAPTCHA image/canvas, then a narrow
+        container whose class or id advertises a captcha/challenge (excluding
+        any form or container holding password/email inputs so credentials never
+        enter the screenshot).
         """
         handle = None
         try:
@@ -1199,12 +1216,13 @@ class PlaywrightSession:
                   }
                   const sel = '[class*="captcha" i], [id*="captcha" i], [class*="challenge" i]';
                   for (const el of document.querySelectorAll(sel)) {
+                    if (el.tagName === 'FORM') continue;
+                    if (el.querySelector('input[type="password"], input[type="email"]')) continue;
                     if (visible(el)) return el;
                   }
                   return null;
                 }
-                """,
-                timeout=3_000,
+                """
             )
         except Exception:  # noqa: BLE001 - screenshot is best-effort
             return None
@@ -1215,11 +1233,20 @@ class PlaywrightSession:
             return element.screenshot(timeout=5_000)
         except Exception:  # noqa: BLE001
             return None
+        finally:
+            try:
+                handle.dispose()
+            except Exception:  # noqa: BLE001
+                pass
 
     def press_key(self, key: str, ref: str | None = None) -> None:
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            raise NavigationBlocked(
+                f"redirected_off_domain:{off.registrable_domain}",
+                off.registrable_domain,
+                str(getattr(self._page, "url", "") or ""),
+            )
         if key not in ALLOWED_KEYS:
             raise ActionFailed(f"key_not_allowed:{key[:20]}")
         if ref:

@@ -50,7 +50,10 @@ STATE_ADVICE: dict[str, str] = {
     "STAGED_UNVERIFIED": (
         "Unproven change. Try `uplift_staged_password` first, then the saved password (or check `uplift_staged_totp`)."
     ),
-    "DOMAIN_UPDATED": "Login redirected to a new HTTPS domain; added that URL to 1Password (no password typed yet).",
+    "DOMAIN_UPDATED": (
+        "Login redirected to a new HTTPS domain; added that URL to 1Password (no password typed yet). "
+        "Re-run `rotato discover` and `rotato run` to rotate on the updated domain."
+    ),
     "SKIPPED_CAPTCHA": (
         "Bot protection the local model could not solve. Re-run with --pause-on-captcha to solve "
         "interactively in Chrome, or --no-llm-captcha to skip the model attempt."
@@ -420,7 +423,12 @@ def _captcha_solver(args: argparse.Namespace, cfg: RotatoConfig) -> LocalModelCa
     model = (
         getattr(args, "captcha_model", None) or cfg.llm_captcha_model or getattr(args, "model", None) or cfg.llm_model
     )
-    base_url = getattr(args, "captcha_url", None) or cfg.llm_captcha_base_url or cfg.llm_base_url
+    base_url = (
+        getattr(args, "captcha_url", None)
+        or cfg.llm_captcha_base_url
+        or getattr(args, "llm_url", None)
+        or cfg.llm_base_url
+    )
     api_key = resolve_llm_key(getattr(args, "llm_key_file", None) or cfg.llm_key_file)
     trusted_hosts = tuple(dict.fromkeys((*cfg.llm_trusted_hosts, *(getattr(args, "trusted_llm_host", None) or ()))))
     allow_remote = bool(getattr(args, "allow_remote_llm", False) or cfg.llm_allow_remote)
@@ -434,7 +442,8 @@ def _captcha_solver(args: argparse.Namespace, cfg: RotatoConfig) -> LocalModelCa
             allow_remote=allow_remote,
             allow_paid_models=allow_paid,
         )
-    except ValueError:
+    except ValueError as exc:
+        print(f"    [WARN] CAPTCHA handoff disabled: {exc}", file=sys.stderr, flush=True)
         return None
 
 
