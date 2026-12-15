@@ -41,7 +41,8 @@ PASSWORD_OPTION_RE = re.compile(
 )
 PASSWORDLESS_HINT_RE = re.compile(
     r"magic link|sign[- ]?in link|log[- ]?in link|one[- ]?time (?:code|link|passcode)|"
-    r"we(?:'ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?(?:a |an )?(?:code|link|e-?mail)|"
+    r"we(?:'ve| have|['’]ll| will)? (?:just )?(?:sent|send|e-?mailed|e-?mail) (?:you )?(?:a |an )?"
+    r"(?:confirmation |verification )?(?:code|link|e-?mail)|"
     r"check your (?:e-?mail|inbox) (?:for|to)|enter the (?:\d[- ]?digit )?code|"
     r"sign[- ]?in with (?:a )?passkey|use your passkey",
     re.I,
@@ -104,7 +105,6 @@ NOT_OTP_CODE_RE = re.compile(
 
 NEW_PASSWORD_RE = re.compile(r"\bnew\b|new[-_]?pass|pass[-_]?new|password1\b|pass1\b", re.I)
 DECOY_PASSWORD_RE = re.compile(r"(?:^|[\W_])(fake|dummy|honeypot|trap|decoy)(?:[\W_]|$)", re.I)
-PASSWORD_TEXT_FIELD_RE = re.compile(r"^(?:input|enter|your|current)?\s*password\b", re.I)
 TERMS_REQUIRED_RE = re.compile(
     r"\b(?:must|need to|please)\s+(?:agree|accept|acknowledge|consent)\b.{0,60}\b(?:terms|conditions|privacy|policy)\b",
     re.I,
@@ -273,10 +273,6 @@ def element_kind(raw: dict[str, Any]) -> str:
     if tag == "input":
         if typ == "password":
             return "password"
-        if typ in {"", "text"}:
-            prompt = (str(raw.get("label", "")) or str(raw.get("placeholder", ""))).strip()
-            if prompt and PASSWORD_TEXT_FIELD_RE.search(prompt) and not NOT_A_SUBMIT_RE.search(prompt):
-                return "password"
         if typ in {"submit", "image"}:
             return "submit"
         if typ in {"button", "reset"}:

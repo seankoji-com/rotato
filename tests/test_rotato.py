@@ -3134,10 +3134,11 @@ def test_five_concrete_form_fixes() -> None:
     form_mgd = find_login_form(snap_mgd)
     assert form_mgd is not None and form_mgd.submit is not None and form_mgd.submit.ref == "e10"
 
-    # 2. Kiteworks-style <input type="text" name="fake-password-element" aria-label="Input password">
+    # 2. Plain <input type="text" aria-label="Input password"> must NOT be classified as kind="password"
+    # because fill_secret() strictly refuses typing passwords into non-type="password" fields.
     assert (
         element_kind({"tag": "input", "input_type": "text", "name": "fake-password-element", "label": "Input password"})
-        == "password"
+        != "password"
     )
     snap_kw = PageSnapshot(
         url="https://files.example/login/",
@@ -3257,6 +3258,7 @@ def test_pr4_review_fixes_unrelated_passwords_max_len_parking_domain_recheck_and
         "https://www.hugedomains.com/domain_profile.cfm?d=old.com",
         "https://sedo.com/search/details/?domain=old.com",
         "https://dan.com/buy-domain/old.com",
+        "https://leasetoown.com/domain/old.com",
         "https://tenant.ciamlogin.com/oauth2/authorize",
         "https://login.windows.net/common/oauth2",
         "https://acme.my.salesforce.com/",
@@ -3340,3 +3342,82 @@ def test_pr4_review_fixes_unrelated_passwords_max_len_parking_domain_recheck_and
     args_bad = argparse.Namespace(**{**vars(args_ok), "captcha_url": "https://untrusted.example/v1"})
     assert _captcha_solver(args_bad, RotatoConfig()) is None
     assert "CAPTCHA handoff disabled" in capsys.readouterr().err
+
+
+def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty-password stubs are skipped by discover; primary-URL off-domain redirects return immediately."""
+    from rotato.browser import NavigationBlocked
+    from rotato.classify import PASSWORDLESS_HINT_RE, element_kind
+
+    # 1. PASSWORDLESS_HINT_RE covers future-tense confirmation-code prompts.
+    assert PASSWORDLESS_HINT_RE.search("We’ll send a confirmation code by text or email.")
+    # 2. Plain type='text' input labelled 'Password' is NOT classified as kind='password'.
+    assert element_kind({"tag": "input", "input_type": "text", "label": "Password"}) != "password"
+
+    # 3. locate_login returns OFF_DOMAIN immediately when primary URL redirects off-domain (no root fallback).
+    visited: list[str] = []
+
+    class _RedirSession:
+        def goto(self, url: str) -> int:
+            visited.append(url)
+            if "reg.old.example" in url:
+                raise NavigationBlocked(
+                    "redirected_off_domain:newbrand.example", "newbrand.example", "https://newbrand.example/"
+                )
+            return 200
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    target = AccountTarget(
+        item_id="redir-1",
+        vault_id="v1",
+        vault_name="Private",
+        title="Old",
+        primary_url="https://reg.old.example/login",
+        primary_host="reg.old.example",
+        registrable_domain="old.example",
+        urls=("https://reg.old.example/login",),
+    )
+    flows = SiteFlows(
+        session=_RedirSession(),  # type: ignore[arg-type]
+        target=target,
+        secret_box=box,
+        policy=RunPolicy(),
+        record=lambda *_a, **_kw: None,
+    )
+    res = flows.locate_login()
+    assert isinstance(res, LoginResult)
+    assert res.outcome is LoginOutcome.OFF_DOMAIN
+    assert res.redirect_url == "https://newbrand.example/"
+    assert visited == ["https://reg.old.example/login"]
+
+    # 4. discover_reused_logins skips Login items with an empty password field.
+    @dataclass
+    class _Ov:
+        id: str
+        category: str = "Login"
+        state: str = "Active"
+
+    items = {
+        "has-pw": _SdkItem(
+            id="has-pw",
+            vault_id="v1",
+            title="Real Login",
+            websites=[_SdkWebsite("https://real.example.com/")],
+            fields=[_SdkField("password", "password", "Concealed", "StrongPass123!")],
+        ),
+        "no-pw": _SdkItem(
+            id="no-pw",
+            vault_id="v1",
+            title="SSO Stub",
+            websites=[_SdkWebsite("https://sso-stub.example.com/")],
+            fields=[_SdkField("username", "username", "Text", "pat@example.com")],
+        ),
+    }
+    op = OnePasswordAdapter(account_name="acct-test")
+    monkeypatch.setattr(op, "list_vaults", lambda: [VaultRecord("v1", "Personal")])
+    monkeypatch.setattr(op, "list_login_overviews", lambda _vid: [_Ov(k) for k in items])
+    monkeypatch.setattr(op, "get_item", lambda item_id, _vid: _clone_sdk_item(items[item_id]))
+    summary = op.discover_reused_logins()
+    assert [t.item_id for t in summary.targets] == ["has-pw"]
+    assert summary.skipped_out_of_scope == 1

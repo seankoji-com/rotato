@@ -161,6 +161,7 @@ DOMAIN_PARKING_DOMAINS: frozenset[str] = frozenset(
         "sedo.com",
         "sedoparking.com",
         "dan.com",
+        "leasetoown.com",
         "afternic.com",
         "bodis.com",
         "parkingcrew.net",

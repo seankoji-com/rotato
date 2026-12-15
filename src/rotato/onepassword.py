@@ -579,6 +579,7 @@ class OnePasswordAdapter:
                     "scope": scope_decision,
                     "has_totp": has_totp,
                     "has_passkey": has_passkey,
+                    "has_password": bool(password),
                     "pw_cluster": pw_cluster,
                 }
             )
@@ -599,6 +600,9 @@ class OnePasswordAdapter:
 
             scope = entry["scope"]
             if not scope.allowed:
+                skipped_out_of_scope += 1
+                continue
+            if not entry["has_password"]:
                 skipped_out_of_scope += 1
                 continue
             if entry["has_totp"] or entry["has_passkey"]:

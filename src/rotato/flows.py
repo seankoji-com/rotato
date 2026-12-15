@@ -598,6 +598,8 @@ class SiteFlows:
             nav = self._goto(url)
             if isinstance(nav, LoginResult):
                 note(nav)
+                if nav.outcome is LoginOutcome.OFF_DOMAIN:
+                    return nav
                 if nav.outcome is LoginOutcome.UNREACHABLE:
                     dead_hosts.add(host)
                 continue
