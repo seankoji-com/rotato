@@ -401,6 +401,9 @@ class SiteFlows:
         """
         if not self._can_pause_for_captcha():
             return None
+        # Do not stall 90s on a static non-interactive HTTP 403/429 or WAF drop with no challenge widget.
+        if snapshot.detected_captcha is None and not (after_submit and snapshot.invisible_captcha):
+            return None
         wait_s = max(5.0, float(self.policy.captcha_wait_s or 120.0))
         bring = getattr(self.session, "bring_to_front", None)
         if callable(bring):

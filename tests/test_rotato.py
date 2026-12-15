@@ -3438,3 +3438,93 @@ def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeyp
     extracted = OnePasswordAdapter._extract_urls(item_redir)
     assert extracted[0] == "https://newbrand.example/"
     assert old_url in extracted
+
+
+def test_playwriter_cdp_tab_isolation_clean_verify_and_no_403_pause() -> None:
+    """Playwriter/CDP sessions isolate route guards to their own tab, verify in clean_context, and skip 403 pauses."""
+    from rotato.browser import BrowserLaunchError, PlaywrightBrowserFactory, is_local_cdp_url
+
+    # 1. Loopback-only CDP URL guard
+    assert is_local_cdp_url("ws://127.0.0.1:19988/cdp/rotato")
+    assert is_local_cdp_url("http://localhost:9222")
+    assert not is_local_cdp_url("ws://evil.example:19988/cdp/rotato")
+    assert not is_local_cdp_url("file:///tmp/cdp")
+    with pytest.raises(BrowserLaunchError, match="non-loopback"):
+        PlaywrightBrowserFactory(cdp_url="ws://evil.example:9222")
+
+    # 2. Shared Chrome context: routes attach ONLY to our tab, and close() never closes or unroutes the user's context.
+    events: list[str] = []
+
+    class _FakeTab:
+        def __init__(self) -> None:
+            self._closed = False
+
+        def set_default_timeout(self, _ms: int) -> None:
+            pass
+
+        def set_default_navigation_timeout(self, _ms: int) -> None:
+            pass
+
+        def on(self, ev: str, _fn: Any) -> None:
+            events.append(f"page.on:{ev}")
+
+        def route(self, pattern: str, _fn: Any) -> None:
+            events.append(f"page.route:{pattern}")
+
+        def unroute_all(self, **_kw: Any) -> None:
+            events.append("page.unroute_all")
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+            events.append("page.close")
+
+    class _FakeSharedContext:
+        def new_page(self) -> _FakeTab:
+            events.append("ctx.new_page")
+            return _FakeTab()
+
+        def route(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("shared user context must never have context.route attached")
+
+        def unroute_all(self, **_kw: Any) -> None:
+            raise AssertionError("shared user context must never have context.unroute_all called")
+
+        def close(self) -> None:
+            raise AssertionError("shared user context must never be closed")
+
+    sess = PlaywrightSession(browser=None, pinned_domain="shop.example", shared_context=_FakeSharedContext())
+    assert not sess.is_headless
+    sess.close()
+    assert "page.route:**/*" in events
+    assert "page.unroute_all" in events
+    assert "page.close" in events
+
+    # 3. _wait_for_human_captcha_solve must NOT pause 90s on a static HTTP 403 block with no CAPTCHA widget.
+    class _VisibleSession:
+        is_headless = False
+
+        def wait(self, _ms: int) -> None:
+            raise AssertionError("must not sleep on non-interactive HTTP 403 wall")
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    flows = SiteFlows(
+        session=_VisibleSession(),  # type: ignore[arg-type]
+        target=_target("p403", "walled.example"),
+        secret_box=box,
+        policy=RunPolicy(pause_on_captcha=True, captcha_wait_s=90.0),
+        record=lambda *_a, **_kw: None,
+    )
+    snap_403 = PageSnapshot(
+        url="https://walled.example/",
+        title="Access Denied",
+        headings=(),
+        alerts=(),
+        elements=(),
+        http_status=403,
+        detected_captcha=None,
+    )
+    assert flows._wait_for_human_captcha_solve(Phase.LOGIN, snap_403, reason="blocked_http_403") is None

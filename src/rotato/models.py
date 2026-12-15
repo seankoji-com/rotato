@@ -426,5 +426,6 @@ class RunPolicy:
     captcha_llm_attempts: int = 2
     captcha_llm_wait_s: float = 12.0
     workers: int = 1
+    cdp_url: str | None = None
     extra_denied_domains: tuple[str, ...] = field(default_factory=tuple)
     extra_allowed_domains: tuple[str, ...] = field(default_factory=tuple)

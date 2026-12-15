@@ -293,7 +293,12 @@ class UpliftHarness:
             else:
                 effective_workers = (
                     max(1, int(self.policy.workers))
-                    if self.policy.headless and not self.policy.pause_on_captcha and not self.policy.dry_run
+                    if (
+                        self.policy.headless
+                        and not self.policy.pause_on_captcha
+                        and not self.policy.dry_run
+                        and not self.policy.cdp_url
+                    )
                     else 1
                 )
                 work_items: list[tuple[int, AccountTarget]] = []
@@ -591,7 +596,13 @@ class UpliftHarness:
         )
         return AccountResult(ctx.target.item_id, state, ctx.box.scrub_text(reason)[:300], failure, ctx.signed_in)
 
-    def _open_session(self, target: AccountTarget, *, headless: bool | None = None) -> BrowserSession:
+    def _open_session(
+        self,
+        target: AccountTarget,
+        *,
+        headless: bool | None = None,
+        clean_context: bool = False,
+    ) -> BrowserSession:
         # A login item can legitimately span domains (a shop and its account portal). Only domains the
         # user already saved on that same vault item (or explicitly allowlisted) are added, and global denylist applies.
         allowed: list[str] = []
@@ -603,12 +614,21 @@ class UpliftHarness:
             decision = evaluate_url_scope(f"https://{extra.strip().lstrip('.')}/", self.policy.extra_denied_domains)
             if decision.allowed and decision.host not in {target.registrable_domain, *allowed}:
                 allowed.append(decision.host)
-        return self.browser_factory.open_session(
-            pinned_domain=target.registrable_domain,
-            extra_allowed_domains=tuple(allowed),
-            extra_denied_domains=self.policy.extra_denied_domains,
-            headless=self.policy.headless if headless is None else headless,
-        )
+        kwargs: dict[str, Any] = {
+            "pinned_domain": target.registrable_domain,
+            "extra_allowed_domains": tuple(allowed),
+            "extra_denied_domains": self.policy.extra_denied_domains,
+            "headless": self.policy.headless if headless is None else headless,
+        }
+        if clean_context:
+            import inspect
+
+            sig = inspect.signature(self.browser_factory.open_session)
+            if "clean_context" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["clean_context"] = True
+        return self.browser_factory.open_session(**kwargs)
 
     def _flows(self, ctx: _Account, session: BrowserSession, deadline: float | None = None) -> Any:
         return self.flows_factory(
@@ -1067,7 +1087,7 @@ class UpliftHarness:
             return ctx.probe_control[probe_url]
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None, clean_context=True)
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 45))
             # If the unauthenticated session sees an authenticated page, the probe URL is NOT proof of login.
             anon_accessible = bool(flows.probe_authenticated(probe_url))
@@ -1093,7 +1113,7 @@ class UpliftHarness:
             return Verdict(False, False, "password_not_available")
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None, clean_context=True)
             # Proof must not be starved by a slow main session.
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
             result: LoginResult = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
@@ -1121,7 +1141,7 @@ class UpliftHarness:
                 ctx.use_headed = True
                 session.close()
                 session = None
-                session = self._open_session(ctx.target, headless=False)
+                session = self._open_session(ctx.target, headless=False, clean_context=True)
                 flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
                 result = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
             ctx.record(Phase.VERIFY_LOGIN.value, f"verify_{handle.value.lower()}", result.outcome.value, result.reason)

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rotato import __version__
-from rotato.browser import PlaywrightBrowserFactory
+from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url
 from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
     DEFAULT_CONFIG_DIR,
@@ -452,6 +452,13 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     if targets is None:
         return EXIT_USAGE
 
+    cdp_url = getattr(args, "cdp_url", None) or (
+        PLAYWRITER_DEFAULT_CDP_URL if getattr(args, "playwriter", False) else None
+    )
+    if cdp_url is not None and not is_local_cdp_url(cdp_url):
+        print(f"ERROR: refusing non-loopback --cdp-url: {cdp_url}", file=sys.stderr)
+        return EXIT_USAGE
+
     policy = RunPolicy(
         max_steps_per_phase=args.max_steps_per_phase,
         account_timeout_s=args.account_timeout_s,
@@ -468,10 +475,15 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         captcha_wait_s=max(10.0, min(float(args.captcha_wait_s), 600.0)),
         solve_captchas_with_llm=not getattr(args, "no_llm_captcha", False),
         workers=(
-            max(1, min(int(args.workers), 8))
-            if args.workers is not None
-            else (1 if (args.headed or args.pause_on_captcha or args.dry_run) else 4)
+            1
+            if cdp_url
+            else (
+                max(1, min(int(args.workers), 8))
+                if args.workers is not None
+                else (1 if (args.headed or args.pause_on_captcha or args.dry_run) else 4)
+            )
         ),
+        cdp_url=cdp_url,
         extra_denied_domains=_merge_denied(cfg, args.deny_domain),
         extra_allowed_domains=_merge_allowed(cfg, args.allow_domain),
     )
@@ -496,7 +508,7 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
             llm=None if args.dry_run else _planner(args, cfg, args.model),
             nav_llm=None if (args.dry_run or not nav_model) else _planner(args, cfg, nav_model),
             captcha_solver=None if args.dry_run else _captcha_solver(args, cfg),
-            browser_factory=PlaywrightBrowserFactory(),
+            browser_factory=PlaywrightBrowserFactory(cdp_url=cdp_url),
             policy=policy,
         )
         batch = harness.run_batch(targets, limit=args.limit, resume=not args.no_resume, progress_cb=write)
@@ -948,6 +960,19 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
         type=float,
         default=120.0,
         help="Seconds to wait for you to solve a CAPTCHA when --pause-on-captcha is set (default: 120)",
+    )
+    p_run.add_argument(
+        "--playwriter",
+        action="store_true",
+        help=(
+            "Drive a dedicated tab in your running Chrome via Playwriter's local CDP relay "
+            "(keeps clean-context verification isolated)"
+        ),
+    )
+    p_run.add_argument(
+        "--cdp-url",
+        default=None,
+        help="Connect to a local Chrome DevTools Protocol endpoint (loopback only, e.g. ws://127.0.0.1:19988/cdp/rotato)",
     )
     p_run.add_argument(
         "--workers",

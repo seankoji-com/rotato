@@ -78,6 +78,20 @@ TRANSIENT_PAGE_ERRORS = (
     "Target closed",
 )
 
+PLAYWRITER_DEFAULT_CDP_URL = "ws://127.0.0.1:19988/cdp/rotato"
+
+
+def is_local_cdp_url(url: str) -> bool:
+    """True only when a CDP endpoint points at loopback (127.0.0.1 / localhost / ::1)."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"ws", "wss", "http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
 
 def _is_turnstile_src(src: str) -> bool:
     """True when an iframe src points at Cloudflare's Turnstile challenge host.
@@ -497,12 +511,15 @@ class PlaywrightSession:
         extra_denied_domains: tuple[str, ...] = (),
         local_site_handler: Any | None = None,
         is_headless: bool = True,
+        shared_context: Any | None = None,
     ) -> None:
         self._pinned_domain = pinned_domain
         self._extra_allowed = tuple(extra_allowed_domains)
         self._extra_denied = tuple(extra_denied_domains)
         self._local = local_site_handler
-        self._is_headless = is_headless
+        self._is_cdp_tab = shared_context is not None
+        self._owns_context = shared_context is None
+        self._is_headless = False if self._is_cdp_tab else is_headless
         self._blocked: list[ScopeDecision] = []
         self._blocked_urls: list[str] = []
         self._dialog_messages: list[str] = []
@@ -513,15 +530,24 @@ class PlaywrightSession:
         # baseline appeared later, as the result of something the harness did.
         self._baseline: tuple[str, list[str]] = ("", [])
         self._pages: list[Any] = []
-        self._context = browser.new_context(
-            locale="en-AU",
-            timezone_id="Australia/Sydney",
-            viewport={"width": 1366, "height": 900},
-            accept_downloads=False,
-        )
-        self._context.route("**/*", self._route_guard)
-        self._context.on("page", self._on_page)
-        self._page = self._context.new_page()
+        if shared_context is not None:
+            # Playwriter / real Chrome CDP mode: open one dedicated tab in the user's existing Chrome
+            # and scope route guards strictly to this tab (and its popups) without touching other tabs.
+            self._context = shared_context
+            self._page = self._context.new_page()
+            self._page.route("**/*", self._route_guard)
+            self._page.on("popup", self._on_page)
+            self._attach(self._page)
+        else:
+            self._context = browser.new_context(
+                locale="en-AU",
+                timezone_id="Australia/Sydney",
+                viewport={"width": 1366, "height": 900},
+                accept_downloads=False,
+            )
+            self._context.route("**/*", self._route_guard)
+            self._context.on("page", self._on_page)
+            self._page = self._context.new_page()
 
     # -- scope -----------------------------------------------------------------
 
@@ -583,6 +609,11 @@ class PlaywrightSession:
 
     def _on_page(self, page: Any) -> None:
         self._pages.append(page)
+        if getattr(self, "_is_cdp_tab", False):
+            try:
+                page.route("**/*", self._route_guard)
+            except Exception:  # noqa: BLE001
+                pass
         self._attach(page)
 
     def _attach(self, page: Any) -> None:
@@ -1110,6 +1141,11 @@ class PlaywrightSession:
         value = secret_box.get(handle)
         self._secrets_filled = True
         try:
+            if getattr(self, "_is_cdp_tab", False):
+                try:
+                    locator.click(timeout=2_000)
+                except Exception:  # noqa: BLE001
+                    pass
             locator.fill(value, timeout=5_000)
             filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
             try:
@@ -1169,6 +1205,11 @@ class PlaywrightSession:
             raise SecretFillRefused("non_secret_into_password_field")
         self._secrets_filled = True
         try:
+            if getattr(self, "_is_cdp_tab", False):
+                try:
+                    locator.click(timeout=2_000)
+                except Exception:  # noqa: BLE001
+                    pass
             locator.fill(value, timeout=5_000)
             filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
             try:
@@ -1271,17 +1312,18 @@ class PlaywrightSession:
         """Surface the visible browser window when human assistance (e.g. solving a CAPTCHA) is needed."""
         if self._is_headless:
             return
-        try:
-            cdp = self._context.new_cdp_session(self._page)
+        if not getattr(self, "_is_cdp_tab", False):
             try:
-                win = cdp.send("Browser.getWindowForTarget")
-                win_id = win.get("windowId")
-                if win_id is not None:
-                    cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
-            finally:
-                cdp.detach()
-        except Exception:  # noqa: BLE001
-            pass
+                cdp = self._context.new_cdp_session(self._page)
+                try:
+                    win = cdp.send("Browser.getWindowForTarget")
+                    win_id = win.get("windowId")
+                    if win_id is not None:
+                        cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+                finally:
+                    cdp.detach()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._page.bring_to_front()
         except Exception:  # noqa: BLE001
@@ -1294,38 +1336,91 @@ class PlaywrightSession:
             return
 
     def close(self) -> None:
-        try:
-            # Drop the route handler first so requests still in flight are not left waiting on it.
-            self._context.unroute_all(behavior="ignoreErrors")
-        except Exception:  # noqa: BLE001
-            pass
+        if getattr(self, "_owns_context", True):
+            try:
+                # Drop the route handler first so requests still in flight are not left waiting on it.
+                self._context.unroute_all(behavior="ignoreErrors")
+            except Exception:  # noqa: BLE001
+                pass
+            for page in list(self._pages) + [self._page]:
+                try:
+                    if not page.is_closed():
+                        page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._context.close()
+            except Exception:  # noqa: BLE001
+                return
+            return
+        # Shared Chrome (Playwriter / CDP): unroute and close ONLY tabs we opened; never touch the user's browser.
+        seen_pages: set[int] = set()
         for page in list(self._pages) + [self._page]:
+            if id(page) in seen_pages:
+                continue
+            seen_pages.add(id(page))
+            try:
+                page.unroute_all(behavior="ignoreErrors")
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 if not page.is_closed():
                     page.close()
             except Exception:  # noqa: BLE001
                 pass
-        try:
-            self._context.close()
-        except Exception:  # noqa: BLE001
-            return
 
 
 class PlaywrightBrowserFactory:
-    """Keeps one Chromium process per worker thread and hands out a fresh, isolated context per session."""
+    """Keeps one Chromium process per worker thread and hands out a fresh, isolated context per session.
 
-    def __init__(self, *, local_site_factory: Callable[[], Any] | None = None) -> None:
+    When `cdp_url` is supplied (e.g. Playwriter's local Chrome relay), primary login/change sessions use
+    a dedicated tab in the user's real Chrome while clean-context verification sessions stay isolated.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_site_factory: Callable[[], Any] | None = None,
+        cdp_url: str | None = None,
+    ) -> None:
         # `local_site_factory` exists only for the self-test and pytest: it serves fake sites from
         # memory and aborts every other request. No CLI flag or environment variable reaches it.
+        if cdp_url is not None and not is_local_cdp_url(cdp_url):
+            raise BrowserLaunchError(f"Refusing non-loopback CDP endpoint: {cdp_url[:120]}")
         self._local_site_factory = local_site_factory
+        self._cdp_url = cdp_url.strip() if cdp_url else None
         self._tls = threading.local()
+
+    def _ensure_cdp_browser(self) -> Any:
+        browser = getattr(self._tls, "cdp_browser", None)
+        if browser is not None and browser.is_connected():
+            return browser
+        self._close_cdp_thread()
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise BrowserLaunchError(
+                "Playwright is not installed. Run through `uv run --with playwright ...`."
+            ) from exc
+        assert self._cdp_url is not None
+        try:
+            pw = sync_playwright().start()
+            self._tls.cdp_pw = pw
+            browser = pw.chromium.connect_over_cdp(self._cdp_url)
+            self._tls.cdp_browser = browser
+        except Exception as exc:  # noqa: BLE001
+            self._close_cdp_thread()
+            raise BrowserLaunchError(
+                f"Failed to connect to Chrome CDP ({self._cdp_url}): {str(exc).splitlines()[0][:180]}"
+            ) from None
+        return browser
 
     def _ensure_browser(self, headless: bool) -> Any:
         browser = getattr(self._tls, "browser", None)
         cur_headless = getattr(self._tls, "headless", None)
         if browser is not None and cur_headless == headless and browser.is_connected():
             return browser
-        self.close_thread()
+        self._close_local_thread()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -1355,7 +1450,7 @@ class PlaywrightBrowserFactory:
                 browser = pw.chromium.launch(headless=headless)
             self._tls.browser = browser
         except Exception as exc:  # noqa: BLE001
-            self.close_thread()
+            self._close_local_thread()
             raise BrowserLaunchError(f"Chromium failed to start: {str(exc).splitlines()[0][:200]}") from None
         self._tls.headless = headless
         return browser
@@ -1367,7 +1462,25 @@ class PlaywrightBrowserFactory:
         extra_allowed_domains: tuple[str, ...] = (),
         extra_denied_domains: tuple[str, ...] = (),
         headless: bool = True,
+        clean_context: bool = False,
     ) -> BrowserSession:
+        if self._cdp_url is not None and not clean_context and self._local_site_factory is None:
+            cdp_browser = self._ensure_cdp_browser()
+            contexts = list(getattr(cdp_browser, "contexts", ()) or ())
+            if not contexts:
+                raise BrowserLaunchError("Connected Chrome CDP browser has no active context.")
+            try:
+                return PlaywrightSession(
+                    browser=cdp_browser,
+                    pinned_domain=pinned_domain,
+                    extra_allowed_domains=extra_allowed_domains,
+                    extra_denied_domains=extra_denied_domains,
+                    local_site_handler=None,
+                    is_headless=False,
+                    shared_context=contexts[0],
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise BrowserLaunchError(f"Chrome CDP tab failed: {str(exc).splitlines()[0][:200]}") from None
         browser = self._ensure_browser(headless)
         try:
             return PlaywrightSession(
@@ -1381,8 +1494,7 @@ class PlaywrightBrowserFactory:
         except Exception as exc:  # noqa: BLE001
             raise BrowserLaunchError(f"Browser context failed: {str(exc).splitlines()[0][:200]}") from None
 
-    def close_thread(self) -> None:
-        """Close the calling thread's Chromium process and Playwright driver (must run on the owning thread)."""
+    def _close_local_thread(self) -> None:
         for closer in (
             getattr(getattr(self._tls, "browser", None), "close", None),
             getattr(getattr(self._tls, "pw", None), "stop", None),
@@ -1396,6 +1508,22 @@ class PlaywrightBrowserFactory:
         self._tls.browser = None
         self._tls.pw = None
         self._tls.headless = None
+
+    def _close_cdp_thread(self) -> None:
+        # Only stop the Playwright driver (disconnects WebSocket without closing the user's Chrome).
+        stop = getattr(getattr(self._tls, "cdp_pw", None), "stop", None)
+        if stop is not None:
+            try:
+                stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._tls.cdp_browser = None
+        self._tls.cdp_pw = None
+
+    def close_thread(self) -> None:
+        """Close the calling thread's Chromium process and Playwright driver (must run on the owning thread)."""
+        self._close_local_thread()
+        self._close_cdp_thread()
 
     def close(self) -> None:
         self.close_thread()
