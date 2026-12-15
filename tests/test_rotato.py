@@ -3644,7 +3644,7 @@ def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None
     for unrelated in ("Incorrect email or password.", "Check your email for a sign-in link", "Email"):
         assert not EMAIL_REQUIRED_RE.search(unrelated), unrelated
     assert SECONDARY_EMAIL_RE.search(
-        "The submitted email is already linked to an existing Gravatar account as a secondary email:"
+        "The submitted email is already linked to an existing Example account as a secondary email:"
     )
     assert SECONDARY_EMAIL_RE.search(
         "This address is already linked to an existing user account, where it is registered as the secondary e-mail"
@@ -3886,7 +3886,7 @@ def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None
 
 def test_sign_in_located_on_autofill_blocking_form_and_dead_sign_in_link() -> None:
     """Two bugs found on live sites: a sign-in form marked autocomplete=new-password, and a link that goes nowhere."""
-    # 1. Azure AD B2C style sign-in (JB Hi-Fi): the password box says new-password only to defeat autofill.
+    # 1. Azure AD B2C style sign-in: the password box says new-password only to defeat autofill.
     b2c = _snap(
         _el("e4", "input", "text", "Email address", form=0),
         _el("e5", "input", "password", "Password", form=0, autocomplete="new-password"),
@@ -3916,7 +3916,7 @@ def test_sign_in_located_on_autofill_blocking_form_and_dead_sign_in_link() -> No
     )
     assert find_login_form(mixed) is None
 
-    # 2. A sign-in link whose click does not navigate (Synology): open the link's own address instead.
+    # 2. A sign-in link whose click does not navigate: open the link's own address instead.
     home = _snap(
         _el("e1", "a", text="Sign In", href="https://account.shop.example/"),
         _el("e2", "button", "button", text="Products"),

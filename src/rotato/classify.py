@@ -598,7 +598,7 @@ def _find_password_login(
         members = _group_members(scope, pw)
         submit = pick_submit(members, order, after=pw)
         submit_is_login = bool(submit and LOGIN_TEXT_RE.search(submit.descriptor))
-        # Some sign-in forms (Azure AD B2C, e.g. JB Hi-Fi) set autocomplete="new-password" only to defeat
+        # Some sign-in forms (Azure AD B2C tenants, for one) set autocomplete="new-password" only to defeat
         # browser autofill. Treat that hint as sign-up unless both the page and the button say "log in".
         if pw.autocomplete == "new-password" and not (
             submit_is_login and bool(LOGIN_TEXT_RE.search(page_context)) and not REGISTER_TEXT_RE.search(page_context)
