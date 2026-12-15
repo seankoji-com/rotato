@@ -2814,8 +2814,16 @@ def test_domain_updated_on_safe_https_redirect_and_refuses_shared_idp(tmp_path: 
         )
         batch = harness.run_batch(targets)
         assert batch.results[0].state == AccountState.DOMAIN_UPDATED
-        assert "https://login.newbrand.example/" in op.items["item-0"]["urls"]
-        assert "https://oldbrand.example/" in op.items["item-0"]["urls"]
+        # Exact-membership checks. The expected URLs are bound to variables first:
+        # CodeQL's py/incomplete-url-substring-sanitization fires on a URL-shaped
+        # string literal placed directly in an ``in`` comparison, even when the other
+        # operand is a list (it does no type inference). A variable on the left is a
+        # plain membership test, which is what this asserts.
+        saved_urls = op.items["item-0"]["urls"]
+        new_brand_url = "https://login.newbrand.example/"
+        old_brand_url = "https://oldbrand.example/"
+        assert new_brand_url in saved_urls
+        assert old_brand_url in saved_urls
         # Generic shared IdP redirect MUST NOT touch vault URLs and stays SKIPPED_OFF_DOMAIN
         assert batch.results[1].state == AccountState.SKIPPED_OFF_DOMAIN
         assert op.items["item-1"]["urls"] == ["https://ssoonly.example/"]

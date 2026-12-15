@@ -273,9 +273,7 @@ class SiteFlows:
             getattr(self.session, "fill_text", None)
         )
 
-    def _try_llm_captcha_solve(
-        self, phase: Phase, snapshot: PageSnapshot, *, reason: str
-    ) -> PageSnapshot | None:
+    def _try_llm_captcha_solve(self, phase: Phase, snapshot: PageSnapshot, *, reason: str) -> PageSnapshot | None:
         """Answer a typed text CAPTCHA with the local model; bounded attempts.
 
         Returns the refreshed snapshot when the challenge clears, else None so
@@ -304,7 +302,9 @@ class SiteFlows:
             try:
                 answer = self.captcha_solver.solve(image, hint=hint, kind=snapshot.detected_captcha or "")
             except Exception as exc:  # noqa: BLE001 - solver failures are non-fatal
-                self.record(phase.value, "captcha_llm", "solver_error", f"attempt={attempt} {type(exc).__name__}"[:200])
+                self.record(
+                    phase.value, "captcha_llm", "solver_error", f"attempt={attempt} {type(exc).__name__}: {exc}"[:200]
+                )
                 return None
             if not answer:
                 self.record(phase.value, "captcha_llm", "no_answer", f"attempt={attempt} {reason}"[:200])
@@ -312,17 +312,14 @@ class SiteFlows:
             try:
                 self.session.fill_text(target.ref, answer)
             except Exception as exc:  # noqa: BLE001
-                self.record(phase.value, "captcha_llm", "fill_error", f"attempt={attempt} {type(exc).__name__}"[:200])
+                self.record(
+                    phase.value, "captcha_llm", "fill_error", f"attempt={attempt} {type(exc).__name__}: {exc}"[:200]
+                )
                 return None
             self.record(phase.value, "captcha_llm", "answered", f"attempt={attempt} len={len(answer)}")
             form = find_login_form(snapshot)
             anchor = (form.identifier or form.password) if form is not None else None
-            embedded = (
-                anchor is not None
-                and target.form >= 0
-                and anchor.form >= 0
-                and target.form == anchor.form
-            )
+            embedded = anchor is not None and target.form >= 0 and anchor.form >= 0 and target.form == anchor.form
             if embedded:
                 # The CAPTCHA field lives inside the login form and is validated on submit.
                 # Leave it filled and let the normal form flow continue; do not submit early.
@@ -455,8 +452,10 @@ class SiteFlows:
 
     def _check_gate(self, phase: Phase, snapshot: PageSnapshot) -> tuple[PageSnapshot, LoginResult | None]:
         gated = self._gate(snapshot)
-        if gated is not None and gated.outcome is LoginOutcome.CAPTCHA and (
-            self._can_pause_for_captcha() or self._can_solve_captcha_with_llm()
+        if (
+            gated is not None
+            and gated.outcome is LoginOutcome.CAPTCHA
+            and (self._can_pause_for_captcha() or self._can_solve_captcha_with_llm())
         ):
             cleared = self._resolve_captcha(phase, snapshot, reason=gated.reason)
             if cleared is not None:

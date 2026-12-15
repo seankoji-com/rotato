@@ -16,13 +16,16 @@ Design notes:
     guaranteed), one text-only retry is attempted using the challenge
     hint; if that also fails the CAPTCHA stays unsolved and the run
     falls back to the existing human-pause / skip behavior.
-  * The solver is strictly best-effort: every failure path returns
-    `None` and is logged by the caller; it never raises into flows.
+  * The solver is strictly best-effort: an unusable model answer or an
+    unreachable endpoint is logged here and surfaced to the caller (as
+    `None` or `CaptchaSolverError`), which falls back to the human-pause /
+    skip path; a solver failure never crashes the rotation run.
 """
 
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from typing import Any, Protocol, Sequence
 
@@ -30,6 +33,8 @@ import requests
 
 from rotato.config import DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL
 from rotato.llm_client import is_allowed_zero_api_model, is_trusted_local_llm_url
+
+logger = logging.getLogger(__name__)
 
 # Answers are short: words or character strings. Bound length and charset so a
 # rambling completion can never be typed into a form field.
@@ -172,11 +177,27 @@ class LocalModelCaptchaSolver:
                     last_exc = RuntimeError(f"HTTP {status}: {getattr(resp, 'text', '')[:160]}")
                     continue
                 data = resp.json()
-                raw = str(data["choices"][0]["message"]["content"] or "")
+                try:
+                    raw = str(data["choices"][0]["message"]["content"] or "")
+                except (KeyError, IndexError, TypeError) as exc:
+                    # A 200 whose body has no choices/message is a model or
+                    # gateway fault, not a transport blip: surface the body.
+                    raise CaptchaSolverError(f"unexpected response shape: {str(data)[:160]!r}") from exc
                 answer = _sanitize_answer(raw)
                 if answer:
                     return answer
+                # The endpoint answered but gave nothing usable (empty, "UNSOLVED",
+                # or stripped to nothing). Log what it actually returned so a failed
+                # solve can be diagnosed without re-running under a debugger.
+                logger.warning(
+                    "captcha solver (%s%s): unusable model answer %r",
+                    kind or "unknown",
+                    " via image" if with_image is not None else " text-only",
+                    raw[:160],
+                )
                 return None
+            except CaptchaSolverError:
+                raise
             except Exception as exc:  # noqa: BLE001 - transport errors are non-fatal
                 last_exc = exc
                 if attempt == 1 and _is_retryable(exc):

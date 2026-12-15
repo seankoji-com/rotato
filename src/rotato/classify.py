@@ -938,6 +938,7 @@ def mfa_offer_signals(snapshot: PageSnapshot) -> tuple[bool, bool]:
     blob = "\n".join([*snapshot.headings, *snapshot.text_lines[:200], *(el.descriptor for el in snapshot.elements)])
     return bool(TOTP_OFFER_RE.search(blob)), bool(PASSKEY_OFFER_RE.search(blob))
 
+
 # A typed CAPTCHA answer field: labeled or named like a challenge. OTP-style
 # one-time-code fields are excluded so this never grabs the MFA input.
 CAPTCHA_INPUT_RE = re.compile(
@@ -962,6 +963,11 @@ def find_captcha_input(snapshot: PageSnapshot) -> PageElement | None:
         # otp via BARE_CODE_RE. The strong CAPTCHA_INPUT_RE match below and
         # the one-time-code autocomplete check keep real MFA fields out.
         if el.kind and el.kind not in {"text", "input", "otp"}:
+            continue
+        # fill_text() drives Playwright's locator.fill(), which only accepts a real
+        # form field. A label, div, span or button that merely matches the challenge
+        # wording is not a valid answer target, so require an input or textarea tag.
+        if el.tag not in {"input", "textarea"}:
             continue
         if el.input_type in {"password", "checkbox", "radio", "submit", "button", "hidden"}:
             continue

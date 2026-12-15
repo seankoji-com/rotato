@@ -418,10 +418,7 @@ def _captcha_solver(args: argparse.Namespace, cfg: RotatoConfig) -> LocalModelCa
     if getattr(args, "no_llm", False) or getattr(args, "no_llm_captcha", False):
         return None
     model = (
-        getattr(args, "captcha_model", None)
-        or cfg.llm_captcha_model
-        or getattr(args, "model", None)
-        or cfg.llm_model
+        getattr(args, "captcha_model", None) or cfg.llm_captcha_model or getattr(args, "model", None) or cfg.llm_model
     )
     base_url = getattr(args, "captcha_url", None) or cfg.llm_captcha_base_url or cfg.llm_base_url
     api_key = resolve_llm_key(getattr(args, "llm_key_file", None) or cfg.llm_key_file)

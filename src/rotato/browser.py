@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Protocol
+from urllib.parse import urlparse
 
 from rotato.classify import (
     BASE32_BLOCK_RE,
@@ -76,6 +77,20 @@ TRANSIENT_PAGE_ERRORS = (
     "Target page, context or browser has been closed",
     "Target closed",
 )
+
+
+def _is_turnstile_src(src: str) -> bool:
+    """True when an iframe src points at Cloudflare's Turnstile challenge host.
+
+    Parsed-hostname equality (not substring matching) so a lookalike host such as
+    ``challenges.cloudflare.com.evil.test`` or the string buried in a query parameter
+    cannot masquerade as a Turnstile frame.
+    """
+    try:
+        host = (urlparse(src).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "challenges.cloudflare.com"
 
 
 class NavigationBlocked(PermissionError):
@@ -922,10 +937,7 @@ class PlaywrightSession:
         invisible_captcha: str | None = None
         if raw.get("hasEmptyHiddenCaptcha"):
             invisible_captcha = "hidden_captcha_token"
-        elif any(
-            isinstance(f, dict) and "challenges.cloudflare.com" in str(f.get("src", "")).lower()
-            for f in (raw.get("iframes") or [])
-        ):
+        elif any(isinstance(f, dict) and _is_turnstile_src(str(f.get("src", ""))) for f in (raw.get("iframes") or [])):
             invisible_captcha = "invisible_turnstile"
         element_tuple = () if blocked else tuple(elements)
         scrubbed_lines = tuple(lines)

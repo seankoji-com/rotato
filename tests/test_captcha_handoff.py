@@ -9,11 +9,13 @@ checkbox-only widgets, and the answered-CAPTCHA gate exemption).
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
 import requests
 
+from rotato.browser import _is_turnstile_src
 from rotato.captcha_solver import (
     CaptchaSolverError,
     LocalModelCaptchaSolver,
@@ -243,9 +245,7 @@ def test_solver_rejects_paid_model_prefix() -> None:
 
 
 def test_solver_answers_from_image() -> None:
-    http = FakeHttpSession(
-        [FakeResponse(200, {"choices": [{"message": {"content": "wxyz"}}]})]
-    )
+    http = FakeHttpSession([FakeResponse(200, {"choices": [{"message": {"content": "wxyz"}}]})])
     solver = _solver(http)
     assert solver.solve(b"\x89PNG-fake", hint="Type the characters shown", kind="datadome") == "wxyz"
     payload = http.posts[0]["json"]
@@ -306,6 +306,30 @@ def test_solver_unsolved_image_falls_through_to_hint_only() -> None:
     assert len(http.posts) == 2
 
 
+def test_solver_logs_unusable_model_answer(caplog: pytest.LogCaptureFixture) -> None:
+    # An empty completion is not an exception, but it must not be silent: the
+    # raw answer is logged so a failed solve can be diagnosed after the fact.
+    http = FakeHttpSession(
+        [
+            FakeResponse(200, {"choices": [{"message": {"content": ""}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": ""}}]}),
+        ]
+    )
+    solver = _solver(http)
+    with caplog.at_level(logging.WARNING, logger="rotato.captcha_solver"):
+        assert solver.solve(b"\x89PNG-fake", hint="Type the characters shown") is None
+    assert "unusable model answer" in caplog.text
+
+
+def test_solver_raises_descriptive_error_on_unexpected_shape() -> None:
+    # A 200 whose body has no choices/message is a model or gateway fault; the
+    # error must carry the response body, not a bare KeyError.
+    http = FakeHttpSession([FakeResponse(200, {"error": "model overloaded"})])
+    solver = _solver(http)
+    with pytest.raises(CaptchaSolverError, match="unexpected response shape"):
+        solver.solve(b"\x89PNG-fake", hint="Type the characters shown")
+
+
 # -- classify helpers ---------------------------------------------------------
 
 
@@ -352,6 +376,28 @@ def test_find_captcha_input_skips_disabled_and_obscured() -> None:
     assert find_captcha_input(snap) is None
 
 
+def test_find_captcha_input_skips_non_form_elements_matching_challenge() -> None:
+    # fill_text() drives Playwright locator.fill(), which only accepts a real form
+    # field. A div[role=textbox] or label that merely echoes the challenge wording
+    # is not a valid answer target and must be skipped, not returned for filling.
+    snap = _snap(
+        _el("e1", tag="div", role="textbox", label="Type the characters", name="captcha", kind="text"),
+        _el("e2", tag="label", label="Enter the code shown", name="answer", kind="otp"),
+        detected_captcha="datadome",
+    )
+    assert find_captcha_input(snap) is None
+
+
+def test_find_captcha_input_accepts_textarea_answer_field() -> None:
+    snap = _snap(
+        _el("e1", tag="textarea", label="Type the characters", name="captcha", kind="text"),
+        detected_captcha="datadome",
+    )
+    found = find_captcha_input(snap)
+    assert found is not None
+    assert found.ref == "e1"
+
+
 def test_captcha_challenge_hint_extracts_challenge_line() -> None:
     snap = _snap(text_lines=("Some navigation", "Type the characters shown: WXYZ7", "Footer"))
     assert captcha_challenge_hint(snap) == "Type the characters shown: WXYZ7"
@@ -360,6 +406,21 @@ def test_captcha_challenge_hint_extracts_challenge_line() -> None:
 def test_captcha_challenge_hint_empty_without_challenge_text() -> None:
     snap = _snap(text_lines=("Welcome back", "Footer"))
     assert captcha_challenge_hint(snap) == ""
+
+
+# -- Turnstile iframe host detection (CodeQL: incomplete URL substring fix) ---
+
+
+def test_is_turnstile_src_matches_exact_host_only() -> None:
+    assert _is_turnstile_src("https://challenges.cloudflare.com/turnstile/v0/api.js") is True
+    # Protocol-relative src resolves to the same hostname.
+    assert _is_turnstile_src("//challenges.cloudflare.com/turnstile/v0/api.js") is True
+    # Lookalike host: the real host is evil.test, not Cloudflare.
+    assert _is_turnstile_src("https://challenges.cloudflare.com.evil.test/x") is False
+    # The string buried in a query parameter must not count as the host.
+    assert _is_turnstile_src("https://evil.test/?redirect=challenges.cloudflare.com") is False
+    assert _is_turnstile_src("") is False
+    assert _is_turnstile_src("not a url at all") is False
 
 
 # -- flow integration ---------------------------------------------------------

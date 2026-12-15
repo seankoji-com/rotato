@@ -328,9 +328,13 @@ def scenarios() -> list[Scenario]:
             "sign-in redirects to another safe HTTPS domain: save the new URL to vault without typing any secret",
             max_logins=0,
             expect_changed=False,
+            # Equality iteration, not ``in``: CodeQL's py/incomplete-url-substring-
+            # sanitization fires on a URL-shaped literal placed directly in an ``in``
+            # comparison even when the container is a list (no type inference). A lambda
+            # cannot bind the literal to a variable, so compare each element with ==.
             check=lambda run: (
                 None
-                if "https://sso.elsewhere.test/" in (run.item.get("urls") or [])
+                if any(u == "https://sso.elsewhere.test/" for u in (run.item.get("urls") or []))
                 else "redirected HTTPS URL was not appended to vault item"
             ),
         ),
