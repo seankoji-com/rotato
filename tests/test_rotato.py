@@ -3443,15 +3443,18 @@ def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeyp
 
 def test_playwriter_cdp_tab_isolation_clean_verify_and_no_403_pause() -> None:
     """Playwriter/CDP sessions isolate route guards to their own tab, verify in clean_context, and skip 403 pauses."""
-    from rotato.browser import BrowserLaunchError, PlaywrightBrowserFactory, is_local_cdp_url
+    from rotato.browser import BrowserLaunchError, PlaywrightBrowserFactory, is_local_cdp_url, redact_cdp_url
 
-    # 1. Loopback-only CDP URL guard
+    # 1. Loopback-only CDP URL guard & token redaction
     assert is_local_cdp_url("ws://127.0.0.1:19988/cdp/rotato")
     assert is_local_cdp_url("http://localhost:9222")
     assert not is_local_cdp_url("ws://evil.example:19988/cdp/rotato")
     assert not is_local_cdp_url("file:///tmp/cdp")
-    with pytest.raises(BrowserLaunchError, match="non-loopback"):
-        PlaywrightBrowserFactory(cdp_url="ws://evil.example:9222")
+    assert redact_cdp_url("ws://127.0.0.1:19988/cdp/rotato?token=secret123") == "ws://127.0.0.1:19988/cdp/rotato"
+    assert redact_cdp_url("ws://user:pass@127.0.0.1:19988/cdp#frag") == "ws://127.0.0.1:19988/cdp"
+    with pytest.raises(BrowserLaunchError, match="non-loopback") as exc_info:
+        PlaywrightBrowserFactory(cdp_url="ws://evil.example:9222?token=secret123")
+    assert "secret123" not in str(exc_info.value)
 
     # 2. Shared Chrome context: routes attach ONLY to our tab, and close() never closes or unroutes the user's context.
     events: list[str] = []

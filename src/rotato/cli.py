@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rotato import __version__
-from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url
+from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url, redact_cdp_url
 from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
     DEFAULT_CONFIG_DIR,
@@ -456,8 +456,15 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         PLAYWRITER_DEFAULT_CDP_URL if getattr(args, "playwriter", False) else None
     )
     if cdp_url is not None and not is_local_cdp_url(cdp_url):
-        print(f"ERROR: refusing non-loopback --cdp-url: {cdp_url}", file=sys.stderr)
+        print(f"ERROR: refusing non-loopback --cdp-url: {redact_cdp_url(cdp_url)}", file=sys.stderr)
         return EXIT_USAGE
+    if cdp_url is not None and "token=" not in cdp_url:
+        pw_token = os.environ.get("PLAYWRITER_TOKEN", "").strip()
+        if pw_token:
+            from urllib.parse import quote
+
+            sep = "&" if "?" in cdp_url else "?"
+            cdp_url = f"{cdp_url}{sep}token={quote(pw_token, safe='')}"
 
     policy = RunPolicy(
         max_steps_per_phase=args.max_steps_per_phase,

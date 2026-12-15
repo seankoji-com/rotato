@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from rotato.classify import (
     BASE32_BLOCK_RE,
@@ -79,6 +79,19 @@ TRANSIENT_PAGE_ERRORS = (
 )
 
 PLAYWRITER_DEFAULT_CDP_URL = "ws://127.0.0.1:19988/cdp/rotato"
+
+
+def redact_cdp_url(url: str) -> str:
+    """Return a log-safe CDP URL with query parameters, fragments, and userinfo removed."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return "<invalid-cdp-url>"
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}{parts.path}"
 
 
 def is_local_cdp_url(url: str) -> bool:
@@ -1407,7 +1420,7 @@ class PlaywrightBrowserFactory:
         # `local_site_factory` exists only for the self-test and pytest: it serves fake sites from
         # memory and aborts every other request. No CLI flag or environment variable reaches it.
         if cdp_url is not None and not is_local_cdp_url(cdp_url):
-            raise BrowserLaunchError(f"Refusing non-loopback CDP endpoint: {cdp_url[:120]}")
+            raise BrowserLaunchError(f"Refusing non-loopback CDP endpoint: {redact_cdp_url(cdp_url)[:120]}")
         self._local_site_factory = local_site_factory
         self._cdp_url = cdp_url.strip() if cdp_url else None
         self._tls = threading.local()
@@ -1431,9 +1444,9 @@ class PlaywrightBrowserFactory:
             self._tls.cdp_browser = browser
         except Exception as exc:  # noqa: BLE001
             self._close_cdp_thread()
-            raise BrowserLaunchError(
-                f"Failed to connect to Chrome CDP ({self._cdp_url}): {str(exc).splitlines()[0][:180]}"
-            ) from None
+            safe_url = redact_cdp_url(self._cdp_url)
+            msg = re.sub(r"([?&]token=)[^&\s\"']+", r"\1[REDACTED]", str(exc).splitlines()[0], flags=re.I)
+            raise BrowserLaunchError(f"Failed to connect to Chrome CDP ({safe_url}): {msg[:180]}") from None
         return browser
 
     def _ensure_browser(self, headless: bool) -> Any:
