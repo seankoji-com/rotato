@@ -452,6 +452,13 @@ DOM_SNAPSHOT_JS = r"""
     '.warning, .notice, .message, .success, .invalid-feedback, .form-error, .field-error, .help-block, ' +
     '[class*="error" i], [class*="alert" i], [class*="success" i], [class*="notice" i], [class*="invalid" i]',
     10, 600);
+  for (const item of found) {
+    if (notices.length >= 12) break;
+    const el = item.el;
+    if (!el.willValidate || !el.validity || el.validity.valid || el.validity.valueMissing) continue;
+    const vm = clip(el.validationMessage || '', 240);
+    if (vm && !notices.includes(vm)) notices.push(vm);
+  }
 
   const iframes = order.filter((n) => n.tagName === 'IFRAME').slice(0, 30).map((f) => {
     const rect = visibleRect(f);

@@ -2894,7 +2894,6 @@ def test_hitrate_iter6_change_current_password_step2_signup_guard_and_diagnostic
         "This password is not correct for this email address.",
         "There is no registered user with that username and password.",
         "Your email address or password was not entered correctly. Please try again.",
-        "Password must contain max 25 characters",
     ):
         assert find_login_rejection([msg], []) == "bad_credentials", msg
 
@@ -3542,7 +3541,39 @@ def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None
     # 1. Additional rejection phrases
     assert find_login_rejection(("That password didn’t work. Try again.",), ()) == "bad_credentials"
     assert find_login_rejection(("There was a problem with your login.",), ()) == "bad_credentials"
-    assert find_login_rejection(("Please enter password between 6-20 characters.",), ()) == "bad_credentials"
+
+    # A length-rule complaint or ordinary login-page wording is not the site refusing the credentials.
+    # These verdicts feed `archive-dead`, so a false "rejected" archives a live vault item.
+    from rotato.classify import find_password_policy_notice, login_rejection_evidence
+
+    for policy in ("Please enter password between 6-20 characters.", "Password must contain max 25 characters"):
+        assert find_login_rejection((policy,), ()) is None, policy
+        assert find_password_policy_notice((policy,), ()), policy
+    for benign in (
+        "No account? Sign up",
+        "No account yet? Register here, it's free.",
+        "Can't find your account?",
+        "Check your email for a sign-in link",
+        "We sent a code to your email. Check your email to continue.",
+        "Unable to sign in? Get help",
+        "Sign in failed? Try another method",
+        "Wrong account? Switch user",
+        "Please enter a valid email address",
+        "Invalid email format",
+        "New user? No account needed to browse",
+    ):
+        assert find_login_rejection((benign,), ()) is None, benign
+    for genuine in (
+        "Incorrect password. Forgot your password?",
+        "Please enter valid credentials.",
+        "There is no registered user with that username and password.",
+        "We couldn't find an account with that email.",
+        "No account found with that email address.",
+        "Please check your email and password and try again.",
+    ):
+        assert find_login_rejection((genuine,), ()) == "bad_credentials", genuine
+    assert login_rejection_evidence(("Welcome", "Incorrect email or password."), ()) == "Incorrect email or password."
+    assert login_rejection_evidence(("Welcome back",), ()) == ""
 
     # 2. Signup redirect detection (account does not exist)
     signup_snap = PageSnapshot(
@@ -3572,6 +3603,53 @@ def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None
         has_logout=True,
     )
     assert not detect_signup_redirect(signed_in_snap, ("Create your account",), ())
+    # A page that still offers a sign-in form is a login page, whatever sign-up wording sits beside it.
+    login_with_signup_cta = PageSnapshot(
+        url="https://jobs.example/login",
+        title="Log in",
+        headings=("Log in",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "email", label="Email", form=0),
+            _el("e2", "input", "password", label="Password", form=0, autocomplete="current-password"),
+            _el("e3", "button", "submit", text="Log in", form=0),
+        ),
+        text_lines=("Log in", "Create an account"),
+    )
+    assert find_login_form(login_with_signup_cta) is not None
+    assert not detect_signup_redirect(login_with_signup_cta, ("Create an account",), ())
+    # Sign-up wording under a sign-in title or heading (no form detected yet) is not a bounce to sign-up.
+    login_titled_snap = PageSnapshot(
+        url="https://store.example/account",
+        title="Sign in to Example",
+        headings=("Sign in",),
+        alerts=(),
+        elements=(),
+        text_lines=("Create an account",),
+    )
+    assert not detect_signup_redirect(login_titled_snap, ("Create an account",), ())
+
+    # 2b. Email-required and secondary-email notices
+    from rotato.classify import EMAIL_REQUIRED_RE, SECONDARY_EMAIL_RE
+
+    for wanted in (
+        "Email address must contain text before and after an '@' symbol",
+        "E-mail must contain an @",
+        "You must enter an email address",
+        "Please enter a valid email address",
+        "A valid e-mail address is required",
+        "Please include an '@' in the email address. 'alice' is missing an '@'.",
+    ):
+        assert EMAIL_REQUIRED_RE.search(wanted), wanted
+    for unrelated in ("Incorrect email or password.", "Check your email for a sign-in link", "Email"):
+        assert not EMAIL_REQUIRED_RE.search(unrelated), unrelated
+    assert SECONDARY_EMAIL_RE.search(
+        "The submitted email is already linked to an existing Gravatar account as a secondary email:"
+    )
+    assert SECONDARY_EMAIL_RE.search(
+        "This address is already linked to an existing user account, where it is registered as the secondary e-mail"
+    )
+    assert not SECONDARY_EMAIL_RE.search("This email is already linked to an existing account.")
 
     # 3. Invisible hidden CAPTCHA token must never trigger human pause (avoids 1s false-clear)
     class _VisibleNoSleep:
@@ -3795,3 +3873,107 @@ def test_login_diagnostics_signup_bounce_email_retry_and_target_closed() -> None
     )
     gated_525 = flows_inv._gate(cf_525)
     assert gated_525 is not None and gated_525.outcome is LoginOutcome.UNREACHABLE
+
+    # 8. "password isn't right" rejection and HTML5 native email validationMessage capture
+    assert find_login_rejection((), ("Sorry, that password isn't right. We can help you recover your password.",)) == (
+        "bad_credentials"
+    )
+    from rotato.classify import EMAIL_REQUIRED_RE
+
+    assert EMAIL_REQUIRED_RE.search("Please include an '@' in the email address. 'alice' is missing an '@'.")
+    assert "validationMessage" in DOM_SNAPSHOT_JS
+
+
+def test_sign_in_located_on_autofill_blocking_form_and_dead_sign_in_link() -> None:
+    """Two bugs found on live sites: a sign-in form marked autocomplete=new-password, and a link that goes nowhere."""
+    # 1. Azure AD B2C style sign-in (JB Hi-Fi): the password box says new-password only to defeat autofill.
+    b2c = _snap(
+        _el("e4", "input", "text", "Email address", form=0),
+        _el("e5", "input", "password", "Password", form=0, autocomplete="new-password"),
+        _el("e8", "button", "submit", text="Log in", form=0),
+        _el("e9", "button", "button", text="Create an account"),
+        url="https://auth.shop.example/tenant/b2c_1a_v1_sign_up_sign_in/oauth2/v2.0/authorize",
+        title="Log in - Shop",
+        headings=("Log in",),
+    )
+    form = find_login_form(b2c)
+    assert form is not None and form.password is not None and form.password.ref == "e5"
+    assert form.identifier is not None and form.identifier.ref == "e4"
+    # The same hint on a page that does not say "log in" on both the page and the button stays a sign-up form.
+    signup = _snap(
+        _el("e4", "input", "text", "Email address", form=0),
+        _el("e5", "input", "password", "Password", form=0, autocomplete="new-password"),
+        _el("e8", "button", "submit", text="Continue", form=0),
+        title="Log in - Shop",
+        headings=("Log in",),
+    )
+    assert find_login_form(signup) is None
+    mixed = _snap(
+        _el("e4", "input", "text", "Email address", form=0),
+        _el("e5", "input", "password", "Password", form=0, autocomplete="new-password"),
+        _el("e8", "button", "submit", text="Log in", form=0),
+        title="Sign up or log in",
+    )
+    assert find_login_form(mixed) is None
+
+    # 2. A sign-in link whose click does not navigate (Synology): open the link's own address instead.
+    home = _snap(
+        _el("e1", "a", text="Sign In", href="https://account.shop.example/"),
+        _el("e2", "button", "button", text="Products"),
+        _el("e3", "button", "button", text="Support"),
+        _el("e4", "button", "button", text="About"),
+        url="https://www.shop.example/",
+    )
+    signin = _snap(
+        _el("e1", "input", "email", "Email", form=0),
+        _el("e2", "input", "password", "Password", form=0, autocomplete="current-password"),
+        _el("e3", "button", "submit", text="Sign in", form=0),
+        url="https://account.shop.example/",
+        title="Sign in",
+    )
+    visited: list[str] = []
+    clicks: list[str] = []
+
+    class _DeadLinkSession:
+        is_headless = True
+
+        def goto(self, url: str) -> int:
+            visited.append(url)
+            return 200
+
+        def settle(self, _timeout_ms: int = 6000) -> None:
+            return None
+
+        def wait(self, _ms: int = 1500) -> None:
+            return None
+
+        def click(self, ref: str) -> None:
+            clicks.append(ref)  # the click is accepted but the tab stays where it is
+
+        def snapshot(self, _box: SecretBox) -> PageSnapshot:
+            return signin if visited[-1].startswith("https://account.shop.example") else home
+
+    target = AccountTarget(
+        item_id="dead-link-1",
+        vault_id="v1",
+        vault_name="Private",
+        title="Shop",
+        primary_url="https://www.shop.example/",
+        primary_host="www.shop.example",
+        registrable_domain="shop.example",
+        urls=("https://www.shop.example/",),
+    )
+    events: list[str] = []
+    flows = SiteFlows(
+        session=_DeadLinkSession(),  # type: ignore[arg-type]
+        target=target,
+        secret_box=SecretBox(),
+        policy=RunPolicy(),
+        record=lambda *a, **_kw: events.append(str(a[3]) if len(a) > 3 else ""),
+    )
+    located = flows.locate_login()
+    assert not isinstance(located, LoginResult)
+    assert located[1].password is not None and located[0].url == "https://account.shop.example/"
+    assert clicks == ["e1"]
+    assert visited == ["https://www.shop.example/", "https://account.shop.example/"]
+    assert "login_entry_address_opened" in events

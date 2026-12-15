@@ -12,7 +12,7 @@ import sys
 import time
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 
 from rotato.agent import AgentOutcome, PhaseAgent, Planner, StepRecorder
@@ -46,8 +46,10 @@ from rotato.classify import (
     find_login_rejection,
     find_login_terms_checkbox,
     find_password_option,
+    find_password_policy_notice,
     is_phone_only,
     login_entry_candidates,
+    login_rejection_evidence,
     mfa_offer_signals,
     nav_candidates,
     new_lines,
@@ -206,8 +208,22 @@ class SiteFlows:
         self.agent = PhaseAgent(session=session, secret_box=secret_box, policy=policy, record=record)
         self.landing_url = ""
         self._loaded_origin = ""
+        self._noted_rejections: set[str] = set()
+        # One USERNAME->EMAIL retry per login, shared by the identifier step and the password step.
+        self._email_retried = False
 
     # -- shared helpers ----------------------------------------------------------
+
+    def _note_rejection(self, phase: Phase, lines: Iterable[str], notices: Iterable[str]) -> None:
+        """Store the line a rejected/locked verdict rests on: such verdicts can archive a vault item."""
+        evidence = login_rejection_evidence(lines, notices)
+        if not evidence:
+            return
+        safe = mask_codes(self.box.scrub_text(evidence))[:240]
+        if safe in self._noted_rejections:
+            return
+        self._noted_rejections.add(safe)
+        self.record(phase.value, "login_diag", "info", f"rejection_evidence={safe}")
 
     def _tick(self) -> None:
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -658,8 +674,20 @@ class SiteFlows:
                 if not candidates or len(tried) >= self.policy.max_login_nav_clicks + 1:
                     note(LoginResult(LoginOutcome.NOT_FOUND, "no_sign_in_form_or_link"))
                     break
-                tried.add(candidates[0].signature)
-                self._click(phase, candidates[0], "login_entry")
+                entry = candidates[0]
+                tried.add(entry.signature)
+                self._click(phase, entry, "login_entry")
+                href = (entry.href or "").strip()
+                here = snapshot.url.split("#", 1)[0].rstrip("/")
+                if entry.kind == "link" and href.startswith("https://") and href.split("#", 1)[0].rstrip("/") != here:
+                    after = self._look(2500)
+                    if after.url.split("#", 1)[0].rstrip("/") == here and find_login_form(after) is None:
+                        # The click went nowhere (new-tab link, overlay or script handler): open its address instead.
+                        nav = self._goto(href)
+                        if isinstance(nav, LoginResult):
+                            note(nav)
+                            break
+                        self.record(phase.value, "click", "ok", "login_entry_address_opened", entry.ref)
             if worst is not None and worst.outcome in {LoginOutcome.CAPTCHA, LoginOutcome.OFF_DOMAIN}:
                 return worst
 
@@ -822,7 +850,6 @@ class SiteFlows:
         busy_cap = started + max(7.0, self.policy.busy_wait_cap_s)
         password_toggle_tried = False
         terms_checkbox_tried = False
-        email_retried = False
         while True:
             snapshot = self._look(1800)
             snapshot, gated = self._check_gate(phase, snapshot)
@@ -841,7 +868,7 @@ class SiteFlows:
                 return LoginResult(LoginOutcome.UNSUPPORTED, "identifier_step:secondary_email_linked")
             if (
                 identifier_handle_used is SecretHandle.USERNAME
-                and not email_retried
+                and not self._email_retried
                 and any(
                     EMAIL_REQUIRED_RE.search(line)
                     for line in (*fresh_notices, *fresh_lines)
@@ -854,7 +881,7 @@ class SiteFlows:
                 if has_distinct_email:
                     refreshed_id = find_login_form(snapshot)
                     if refreshed_id is not None and refreshed_id.identifier is not None:
-                        email_retried = True
+                        self._email_retried = True
                         identifier_handle_used = SecretHandle.EMAIL
                         if self._fill(phase, refreshed_id.identifier, SecretHandle.EMAIL) is not None:
                             before_lines = snapshot.text_lines
@@ -889,6 +916,8 @@ class SiteFlows:
                             deadline = max(deadline, time.monotonic() + 7)
                             continue
             rejection = find_login_rejection(fresh_lines, fresh_notices)
+            if rejection:
+                self._note_rejection(phase, fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "identifier_step:lockout")
             if rejection:
@@ -958,7 +987,6 @@ class SiteFlows:
         busy_cap = started + max(self.policy.login_result_timeout_s, self.policy.busy_wait_cap_s)
         totp_used = False
         post_submit_captcha_tried = False
-        email_retried = False
         weak_polls = 0
         last_reason = "no_response_after_submit"
         while True:
@@ -977,7 +1005,7 @@ class SiteFlows:
             if (
                 form is not None
                 and identifier_handle_used is SecretHandle.USERNAME
-                and not email_retried
+                and not self._email_retried
                 and any(
                     EMAIL_REQUIRED_RE.search(line)
                     for line in (*fresh_notices, *fresh_lines)
@@ -994,7 +1022,7 @@ class SiteFlows:
                     and password_handle is not None
                     and self.budget.consume("login_email_retry")
                 ):
-                    email_retried = True
+                    self._email_retried = True
                     identifier_handle_used = SecretHandle.EMAIL
                     if (
                         self._fill(phase, form.identifier, SecretHandle.EMAIL) is not None
@@ -1019,8 +1047,18 @@ class SiteFlows:
                         totp_used=totp_used,
                     )
             rejection = find_login_rejection(fresh_lines, fresh_notices)
+            if rejection:
+                self._note_rejection(phase, fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "lockout", submitted=True, totp_used=totp_used)
+            if form is not None and not rejection and find_password_policy_notice(fresh_lines, fresh_notices):
+                # The form refused to send a password that breaks its length rule: nothing was tested.
+                return LoginResult(
+                    LoginOutcome.UNSUPPORTED,
+                    "stored_password_breaks_site_length_rule",
+                    submitted=True,
+                    totp_used=totp_used,
+                )
             if form is not None and rejection:
                 return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
             if snapshot.detected_captcha:

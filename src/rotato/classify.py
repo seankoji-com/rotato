@@ -141,33 +141,48 @@ LOGIN_REJECT_RE = re.compile(
     r"log[- ]?in|sign[- ]?in|account|details?)|"
     r"(?:e-?mail|username|user|password|credentials?|account|details?).{0,45}"
     r"(?:is\s+|are\s+|was\s+|were\s+)?(?:incc?or+ect|invalid|wrong|"
-    r"not\s+(?:valid|correct|found|recogni[sz]ed|registered|entered\s+correctly)|"
-    r"unrecogni[sz]ed|isn['’]?t\s+registered|does(?:n['’]?t|\s+not)\s+(?:match|exist)|"
+    r"not\s+(?:valid|correct|right|found|recogni[sz]ed|registered|entered\s+correctly)|"
+    r"unrecogni[sz]ed|isn['’]?t\s+(?:right|correct|valid|registered)|does(?:n['’]?t|\s+not)\s+(?:match|exist)|"
     r"did(?:n['’]?t|\s+not)\s+(?:match|work)|don['’]?t\s+match|do\s+not\s+match)|"
-    r"(?:no|couldn['’]?t\s+find|could\s+not\s+find|can['’]?t\s+find|cannot\s+find)\s+"
+    r"(?:couldn['’]?t\s+find|could\s+not\s+find|can['’]?t\s+find|cannot\s+find)\s+"
     r"(?:an?\s+|your\s+)?(?:registered\s+|matching\s+)?(?:account|user)|"
+    # A bare "No account? Sign up" link is not a refusal: require the sentence to say none was found.
+    r"\bno\s+(?:registered\s+|matching\s+|such\s+)?(?:account|user)\s+"
+    r"(?:(?:was\s+|is\s+)?found|exists?|with|for|match|associated|registered|linked)|"
     r"(?:couldn['’]?t|could\s+not|unable\s+to)\s+verify\s+(?:your\s+)?(?:account|credentials?)|"
-    r"(?:please\s+)?enter\s+(?:a\s+)?valid\s+(?:e-?mail|username|password|credentials?)|"
+    r"(?:please\s+)?enter\s+(?:a\s+)?valid\s+credentials?|"
     r"unable\s+to\s+(?:log|sign)\s*in|"
     r"(?:was\s+a\s+)?problem\s+with\s+your\s+(?:log|sign)[- ]?in|"
     r"(?:log|sign)[- ]?in\s+failed|login\s+failed|authentication\s+failed|"
-    r"check\s+your\s+(?:e-?mail|username|password|details|credentials)|"
+    # "Check your email for a sign-in link" is a passwordless prompt, so e-mail only counts beside a password.
+    r"check\s+your\s+(?:username|password|details|credentials|e-?mail(?:\s+address)?\s*(?:and|or|/|&))|"
     r"invalid\s+credentials|incorrect\s+credentials|wrong\s+credentials|"
-    r"(?:password|passcode)\s+must\s+(?:contain|be|have)\s+(?:max(?:imum)?|at\s+most|no\s+more\s+than)\s+\d+|"
-    r"(?:enter\s+(?:a\s+)?)?password\s+(?:must\s+be\s+)?between\s+\d+\s*(?:[-–—]|to|and)\s*\d+\s*char|"
     r"メールアドレス.{0,20}パスワード.{0,20}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
     r"パスワード.{0,16}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
     r"ログイン.{0,12}(?:できません|失敗)",
     re.I,
 )
+# The stored password breaks the site's length rule. That is the form refusing to send it, not the site
+# refusing the credentials, so it must never be reported as a rejected (archivable) sign-in.
+PASSWORD_POLICY_RE = re.compile(
+    r"(?:password|passcode)\s+must\s+(?:contain|be|have)\s+(?:max(?:imum)?|at\s+most|no\s+more\s+than)\s+\d+|"
+    r"(?:enter\s+(?:a\s+)?)?password\s+(?:must\s+be\s+)?between\s+\d+\s*(?:[-–—]|to|and)\s*\d+\s*char",
+    re.I,
+)
+# Help links phrased as questions ("Can't find your account?", "Unable to sign in? Get help") are not refusals.
+QUESTION_SENTENCE_RE = re.compile(r"[^.!?。？]*[?？]")
+IDENTIFIER_FORMAT_RE = re.compile(r"\bformat(?:ted)?\b", re.I)
+CREDENTIAL_PAIR_RE = re.compile(r"password|passcode|credentials?", re.I)
 EMAIL_REQUIRED_RE = re.compile(
-    r"e-?mail(?:\s+address)?\s+must\s+contain\b.{0,50}@|"
+    r"e-?mail(?:\s+address)?\s+must\s+contain.{0,50}@|"
+    r"please\s+include\s+an?\s+['\"]?@['\"]?\s+in\s+the\s+e-?mail|"
+    r"please\s+enter\s+a\s+part\s+(?:following|followed\s+by)\s+['\"]?@['\"]?|"
     r"\b(?:must|please)\s+enter\s+an?\s+(?:valid\s+)?e-?mail(?:\s+address)?\b|"
     r"\bvalid\s+e-?mail(?:\s+address)?\s+is\s+required\b",
     re.I,
 )
 SECONDARY_EMAIL_RE = re.compile(
-    r"already\s+linked\s+to\s+an\s+existing\b.{0,40}\bsecondary\s+e-?mail",
+    r"already\s+linked\s+to\s+an\s+existing\b.{0,80}\bsecondary\s+e-?mail",
     re.I,
 )
 SIGNUP_REDIRECT_RE = re.compile(
@@ -576,13 +591,19 @@ def _find_password_login(
         if len(group) != 1:
             continue  # two password boxes in one form is registration or change-password, never login
         pw = group[0]
-        if pw.autocomplete == "new-password" or NEW_PASSWORD_RE.search(pw.descriptor):
+        if NEW_PASSWORD_RE.search(pw.descriptor):
             continue
         if CONFIRM_PASSWORD_RE.search(pw.descriptor):
             continue
         members = _group_members(scope, pw)
         submit = pick_submit(members, order, after=pw)
         submit_is_login = bool(submit and LOGIN_TEXT_RE.search(submit.descriptor))
+        # Some sign-in forms (Azure AD B2C, e.g. JB Hi-Fi) set autocomplete="new-password" only to defeat
+        # browser autofill. Treat that hint as sign-up unless both the page and the button say "log in".
+        if pw.autocomplete == "new-password" and not (
+            submit_is_login and bool(LOGIN_TEXT_RE.search(page_context)) and not REGISTER_TEXT_RE.search(page_context)
+        ):
+            continue
         if submit and REGISTER_TEXT_RE.search(submit.descriptor) and not submit_is_login:
             continue
         if submit and RESET_TEXT_RE.search(submit.descriptor) and not submit_is_login:
@@ -959,19 +980,37 @@ def detect_signup_redirect(
     )
 
 
-def find_login_rejection(lines: Iterable[str], notices: Iterable[str]) -> str | None:
-    """Return 'lockout' or 'bad_credentials' when the site says the sign-in was refused."""
+def _login_rejection(lines: Iterable[str], notices: Iterable[str]) -> tuple[str | None, str]:
     verdict: str | None = None
+    evidence = ""
     for line in [*notices, *lines]:
         if not line or len(line) > 260:
             continue
         if LOCKOUT_RE.search(line):
-            return "lockout"
+            return "lockout", line
         if NON_AUTH_ERROR_RE.search(line) and not AUTH_SUBJECT_RE.search(line):
             continue
-        if LOGIN_REJECT_RE.search(line):
-            verdict = "bad_credentials"
-    return verdict
+        statement = QUESTION_SENTENCE_RE.sub(" ", line)
+        if IDENTIFIER_FORMAT_RE.search(statement) and not CREDENTIAL_PAIR_RE.search(statement):
+            continue
+        if LOGIN_REJECT_RE.search(statement) and verdict is None:
+            verdict, evidence = "bad_credentials", line
+    return verdict, evidence
+
+
+def find_login_rejection(lines: Iterable[str], notices: Iterable[str]) -> str | None:
+    """Return 'lockout' or 'bad_credentials' when the site says the sign-in was refused."""
+    return _login_rejection(lines, notices)[0]
+
+
+def login_rejection_evidence(lines: Iterable[str], notices: Iterable[str]) -> str:
+    """The exact line that made find_login_rejection decide, so the verdict can be audited later."""
+    return _login_rejection(lines, notices)[1]
+
+
+def find_password_policy_notice(lines: Iterable[str], notices: Iterable[str]) -> bool:
+    """True when the page complains that the typed password breaks its length rule."""
+    return any(line and len(line) <= 260 and PASSWORD_POLICY_RE.search(line) for line in (*notices, *lines))
 
 
 def find_change_result(lines: Iterable[str], notices: Iterable[str]) -> str | None:
