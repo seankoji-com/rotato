@@ -419,6 +419,12 @@ class RunPolicy:
     headed_fallback_on_bot_wall: bool = False
     pause_on_captcha: bool = False
     captcha_wait_s: float = 120.0
+    # Local-model CAPTCHA handoff: solve typed text-answer CAPTCHAs with the
+    # configured local model instead of blocking rotation. No-op when no
+    # solver is wired or the challenge has no typed-answer field.
+    solve_captchas_with_llm: bool = True
+    captcha_llm_attempts: int = 2
+    captcha_llm_wait_s: float = 12.0
     workers: int = 1
     extra_denied_domains: tuple[str, ...] = field(default_factory=tuple)
     extra_allowed_domains: tuple[str, ...] = field(default_factory=tuple)

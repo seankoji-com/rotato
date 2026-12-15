@@ -119,6 +119,8 @@ class BrowserSession(Protocol):
     def settle(self, timeout_ms: int = 6000) -> None: ...
     def click(self, ref: str) -> None: ...
     def fill_secret(self, ref: str, handle: SecretHandle, secret_box: SecretBox) -> int: ...
+    def fill_text(self, ref: str, value: str) -> int: ...
+    def screenshot_captcha(self) -> bytes | None: ...
     def press_key(self, key: str, ref: str | None = None) -> None: ...
     @property
     def is_headless(self) -> bool:
@@ -1122,6 +1124,85 @@ class PlaywrightSession:
             return filled_len
         except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value; never re-raise them
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
+
+    def fill_text(self, ref: str, value: str) -> int:
+        """Type non-secret text (e.g. a CAPTCHA answer) under the same domain guards as fill_secret."""
+        if self._check_committed_url() is not None:
+            raise SecretFillRefused("page_outside_account_domains")
+        page_url = str(getattr(self._page, "url", "") or "")
+        page_decision = self._decide(page_url, require_https=True)
+        if not page_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_page:{page_decision.reason}")
+        frame_url = self._frame_url_for(ref)
+        frame_decision = self._decide(frame_url, require_https=True)
+        if not frame_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_frame:{frame_decision.reason}")
+        locator = self._locator(ref)
+        self._secrets_filled = True
+        try:
+            locator.fill(value, timeout=5_000)
+            filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
+            try:
+                locator.evaluate("el => el.dispatchEvent(new Event('blur', {bubbles: true}))", timeout=1_000)
+            except Exception:  # noqa: BLE001 - best-effort validation trigger
+                pass
+            return filled_len
+        except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value
+            raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
+
+    def screenshot_captcha(self) -> bytes | None:
+        """PNG bytes of the visible CAPTCHA widget, or None when no widget is on screen.
+
+        Looks for a CAPTCHA iframe, then a CAPTCHA image/canvas, then any
+        element whose class or id advertises a captcha/challenge. The first
+        visible match within the viewport wins; element screenshots handle
+        scrolling, so no clip math is needed.
+        """
+        handle = None
+        try:
+            handle = self._page.evaluate_handle(
+                """
+                () => {
+                  const patSrc = 'recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|' +
+                    'funcaptcha|arkose|captcha|antibot|bot-detect';
+                  const pats = new RegExp(patSrc, 'i');
+                  const visible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 40 || r.height < 20) return false;
+                    if (r.bottom < 0 || r.top > window.innerHeight) return false;
+                    const cs = getComputedStyle(el);
+                    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.05;
+                  };
+                  for (const f of document.querySelectorAll('iframe')) {
+                    const src = f.getAttribute('src') || '';
+                    const title = f.getAttribute('title') || '';
+                    if ((pats.test(src) || pats.test(title)) && visible(f)) return f;
+                  }
+                  for (const img of document.querySelectorAll('img, canvas')) {
+                    const src = img.getAttribute('src') || '';
+                    const alt = img.getAttribute('alt') || '';
+                    const cls = String(img.className || '');
+                    const hit = pats.test(src) || pats.test(alt) || /captcha|challenge/i.test(cls);
+                    if (hit && visible(img)) return img;
+                  }
+                  const sel = '[class*="captcha" i], [id*="captcha" i], [class*="challenge" i]';
+                  for (const el of document.querySelectorAll(sel)) {
+                    if (visible(el)) return el;
+                  }
+                  return null;
+                }
+                """,
+                timeout=3_000,
+            )
+        except Exception:  # noqa: BLE001 - screenshot is best-effort
+            return None
+        try:
+            element = handle.as_element()
+            if element is None:
+                return None
+            return element.screenshot(timeout=5_000)
+        except Exception:  # noqa: BLE001
+            return None
 
     def press_key(self, key: str, ref: str | None = None) -> None:
         off = self._check_committed_url()

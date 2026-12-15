@@ -33,6 +33,21 @@ OLD_PASSWORD = "Old-Reused-Passw0rd!42"
 USERNAME = "pat.tester@mailbox.test"
 
 
+class ScriptedCaptchaSolver:
+    """Deterministic stand-in for the local model: returns a fixed answer."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[str] = []
+
+    def solve(self, image_png: bytes | None, *, hint: str = "", kind: str = "") -> str:
+        self.calls.append(kind or hint)
+        return self.answer
+
+    def health(self) -> tuple[bool, str]:
+        return True, "scripted"
+
+
 class InMemoryVault:
     """In-memory VaultAdapter stand-in with the same write-ahead semantics."""
 
@@ -194,6 +209,7 @@ class Scenario:
     extra_sites: tuple[VirtualSite, ...] = ()
     check: Callable[["ScenarioRun"], str | None] | None = None
     stored_password: str = OLD_PASSWORD
+    captcha_solver: Any | None = None
 
 
 @dataclass
@@ -280,6 +296,14 @@ def scenarios() -> list[Scenario]:
             "visible CAPTCHA widget: skip before submitting anything",
             max_logins=0,
             expect_changed=False,
+        ),
+        Scenario(
+            "captcha-text-llm-solved",
+            _site("captcha-text.test", captcha_text="wxyz"),
+            AccountState.COMPLETED_PASSWORD_ROTATED,
+            "typed-answer CAPTCHA in the login form: the local model fills the answer, then the run rotates",
+            expect_changed=True,
+            captcha_solver=ScriptedCaptchaSolver("wxyz"),
         ),
         Scenario(
             "bot-wall",
@@ -429,6 +453,7 @@ def run_scenario(
                 vault=vault,
                 state=store,
                 llm=planner,
+                captcha_solver=scenario.captcha_solver,
                 browser_factory=factory,
                 policy=RunPolicy(headless=headless, account_timeout_s=240, login_result_timeout_s=8),
                 network_check=lambda: True,

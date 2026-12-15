@@ -17,6 +17,7 @@ from typing import Any
 
 from rotato import __version__
 from rotato.browser import PlaywrightBrowserFactory
+from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
     DEFAULT_CONFIG_DIR,
     RotatoConfig,
@@ -50,7 +51,10 @@ STATE_ADVICE: dict[str, str] = {
         "Unproven change. Try `uplift_staged_password` first, then the saved password (or check `uplift_staged_totp`)."
     ),
     "DOMAIN_UPDATED": "Login redirected to a new HTTPS domain; added that URL to 1Password (no password typed yet).",
-    "SKIPPED_CAPTCHA": "Bot protection (re-run with --pause-on-captcha to solve interactively in Chrome).",
+    "SKIPPED_CAPTCHA": (
+        "Bot protection the local model could not solve. Re-run with --pause-on-captcha to solve "
+        "interactively in Chrome, or --no-llm-captcha to skip the model attempt."
+    ),
     "SKIPPED_MFA_CHALLENGE": "The site asked for a second factor. Rotate by hand.",
     "SKIPPED_LOGIN_REJECTED": "The site refused the saved credentials (archivable via `rotato archive-dead`).",
     "SKIPPED_LOCKED_OUT": "The site reported a lockout or disabled account. Left untouched for manual recovery.",
@@ -404,6 +408,39 @@ def cmd_discover(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     return EXIT_OK
 
 
+def _captcha_solver(args: argparse.Namespace, cfg: RotatoConfig) -> LocalModelCaptchaSolver | None:
+    """Build the CAPTCHA handoff solver; None when disabled or the endpoint is untrusted.
+
+    Uses a dedicated [captcha]/ROTATO_CAPTCHA_* endpoint when configured,
+    otherwise the same local planner endpoint. Model resolution mirrors the
+    planner: CLI flag > config override > --model/config default.
+    """
+    if getattr(args, "no_llm", False) or getattr(args, "no_llm_captcha", False):
+        return None
+    model = (
+        getattr(args, "captcha_model", None)
+        or cfg.llm_captcha_model
+        or getattr(args, "model", None)
+        or cfg.llm_model
+    )
+    base_url = getattr(args, "captcha_url", None) or cfg.llm_captcha_base_url or cfg.llm_base_url
+    api_key = resolve_llm_key(getattr(args, "llm_key_file", None) or cfg.llm_key_file)
+    trusted_hosts = tuple(dict.fromkeys((*cfg.llm_trusted_hosts, *(getattr(args, "trusted_llm_host", None) or ()))))
+    allow_remote = bool(getattr(args, "allow_remote_llm", False) or cfg.llm_allow_remote)
+    allow_paid = bool(getattr(args, "allow_paid_models", False) or cfg.llm_allow_paid_models)
+    try:
+        return LocalModelCaptchaSolver(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            trusted_hosts=trusted_hosts,
+            allow_remote=allow_remote,
+            allow_paid_models=allow_paid,
+        )
+    except ValueError:
+        return None
+
+
 def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     targets = _select(args)
     if targets is None:
@@ -423,6 +460,7 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         headed_fallback_on_bot_wall=bool(getattr(args, "headed_fallback", False)) and not args.no_headed_fallback,
         pause_on_captcha=args.pause_on_captcha,
         captcha_wait_s=max(10.0, min(float(args.captcha_wait_s), 600.0)),
+        solve_captchas_with_llm=not getattr(args, "no_llm_captcha", False),
         workers=(
             max(1, min(int(args.workers), 8))
             if args.workers is not None
@@ -451,6 +489,7 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
             state=state,
             llm=None if args.dry_run else _planner(args, cfg, args.model),
             nav_llm=None if (args.dry_run or not nav_model) else _planner(args, cfg, nav_model),
+            captcha_solver=None if args.dry_run else _captcha_solver(args, cfg),
             browser_factory=PlaywrightBrowserFactory(),
             policy=policy,
         )
@@ -524,6 +563,7 @@ def cmd_probe(args: argparse.Namespace, cfg: RotatoConfig) -> int:
             vault=None,
             state=state,
             llm=_planner(args, cfg, args.model),
+            captcha_solver=_captcha_solver(args, cfg),
             browser_factory=PlaywrightBrowserFactory(),
             policy=RunPolicy(headless=not args.headed, extra_denied_domains=_merge_denied(cfg, args.deny_domain)),
         )
@@ -794,6 +834,21 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
         )
         p.add_argument("--no-fallback", action="store_true", help="Disable fallback models")
         p.add_argument("--no-llm", action="store_true", help="Deterministic only: never ask a model for help")
+        p.add_argument(
+            "--no-llm-captcha",
+            action="store_true",
+            help="Never hand CAPTCHAs to the local model (typed-answer challenges stay skipped or paused)",
+        )
+        p.add_argument(
+            "--captcha-model",
+            default=None,
+            help="Model for the CAPTCHA handoff (default: the --model / [llm] model)",
+        )
+        p.add_argument(
+            "--captcha-url",
+            default=None,
+            help="OpenAI-compatible /v1 URL for the CAPTCHA handoff (default: the --llm-url / [llm] URL)",
+        )
         p.add_argument(
             "--llm-key-file",
             default=active.llm_key_file,

@@ -937,3 +937,58 @@ def mfa_offer_signals(snapshot: PageSnapshot) -> tuple[bool, bool]:
     """(totp_offered, passkey_offered) judged from visible account-settings text."""
     blob = "\n".join([*snapshot.headings, *snapshot.text_lines[:200], *(el.descriptor for el in snapshot.elements)])
     return bool(TOTP_OFFER_RE.search(blob)), bool(PASSKEY_OFFER_RE.search(blob))
+
+# A typed CAPTCHA answer field: labeled or named like a challenge. OTP-style
+# one-time-code fields are excluded so this never grabs the MFA input.
+CAPTCHA_INPUT_RE = re.compile(
+    r"captcha|challenge|verification code below|type the (?:characters|letters|word|code)|"
+    r"are you (?:a )?(?:human|robot)|spoken word|what do you see|enter the code shown|confirm you are human",
+    re.IGNORECASE,
+)
+_OTP_AUTOCOMPLETE_RE = re.compile(r"one-time-code|sms-otp", re.IGNORECASE)
+
+
+def find_captcha_input(snapshot: PageSnapshot) -> PageElement | None:
+    """Return the visible text input a typed CAPTCHA answer belongs in, if any.
+
+    Only text-ish inputs qualify; password fields and one-time-code (OTP)
+    fields are skipped. This is used by the local-model CAPTCHA handoff to
+    decide whether a challenge can be answered at all: checkbox-only
+    CAPTCHAs (reCAPTCHA "I'm not a robot", Turnstile) have no input and
+    return None.
+    """
+    for el in snapshot.elements:
+        # "otp" kind is allowed: "enter the code shown" CAPTCHAs classify as
+        # otp via BARE_CODE_RE. The strong CAPTCHA_INPUT_RE match below and
+        # the one-time-code autocomplete check keep real MFA fields out.
+        if el.kind and el.kind not in {"text", "input", "otp"}:
+            continue
+        if el.input_type in {"password", "checkbox", "radio", "submit", "button", "hidden"}:
+            continue
+        if el.input_type and el.input_type not in {"text", "tel", "number", "search", "email", ""}:
+            continue
+        if _OTP_AUTOCOMPLETE_RE.search(el.autocomplete):
+            continue
+        if el.disabled or el.obscured:
+            continue
+        if not CAPTCHA_INPUT_RE.search(el.descriptor):
+            continue
+        return el
+    return None
+
+
+_CHALLENGE_HINT_RE = re.compile(
+    r"type the (?:characters|letters|word|code)[^\n]{0,80}|"
+    r"enter the (?:characters|letters|word|code|text)[^\n]{0,80}|"
+    r"spoken word[^\n]{0,80}|what do you see[^\n]{0,80}",
+    re.IGNORECASE,
+)
+
+
+def captcha_challenge_hint(snapshot: PageSnapshot) -> str:
+    """Short challenge text near a CAPTCHA, for the solver's text-only path."""
+    for line in snapshot.text_lines[:200]:
+        match = _CHALLENGE_HINT_RE.search(line)
+        if match:
+            return match.group(0).strip()[:120]
+    return ""

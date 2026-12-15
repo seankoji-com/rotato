@@ -12,7 +12,7 @@ import sys
 import time
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from rotato.agent import AgentOutcome, PhaseAgent, Planner, StepRecorder
@@ -33,8 +33,10 @@ from rotato.classify import (
     TERMS_REQUIRED_RE,
     ChangeForm,
     LoginForm,
+    captcha_challenge_hint,
     consent_dismiss_candidate,
     extract_password_max_length,
+    find_captcha_input,
     find_change_form,
     find_change_result,
     find_login_form,
@@ -186,6 +188,7 @@ class SiteFlows:
         nav_planner: Planner | None = None,
         deadline: float | None = None,
         submission_budget: SubmissionBudget | None = None,
+        captcha_solver: Any | None = None,
     ) -> None:
         self.session = session
         self.target = target
@@ -194,6 +197,7 @@ class SiteFlows:
         self.record = record
         self.planner = planner
         self.nav_planner = nav_planner or planner
+        self.captcha_solver = captcha_solver
         self.deadline = deadline
         self.budget = submission_budget or SubmissionBudget(3)
         self.agent = PhaseAgent(session=session, secret_box=secret_box, policy=policy, record=record)
@@ -242,6 +246,11 @@ class SiteFlows:
         if snapshot.detected_error_page:
             return LoginResult(LoginOutcome.UNREACHABLE, f"browser_error_page:{snapshot.detected_error_page}")
         if snapshot.detected_captcha:
+            answered = find_captcha_input(snapshot)
+            if answered is not None and answered.value_len > 0:
+                # An embedded typed-answer CAPTCHA already filled by the model: the site
+                # validates it when the form is submitted, so do not gate again.
+                return None
             return LoginResult(LoginOutcome.CAPTCHA, f"captcha:{snapshot.detected_captcha}")
         if snapshot.http_status in {403, 429} and len(snapshot.elements) <= 5 and find_login_form(snapshot) is None:
             return LoginResult(LoginOutcome.CAPTCHA, f"blocked_http_{snapshot.http_status}")
@@ -255,6 +264,125 @@ class SiteFlows:
 
     def _can_pause_for_captcha(self) -> bool:
         return bool(self.policy.pause_on_captcha) and not bool(getattr(self.session, "is_headless", True))
+
+    def _can_solve_captcha_with_llm(self) -> bool:
+        """True when the local-model CAPTCHA handoff can run on this session."""
+        if not self.policy.solve_captchas_with_llm or self.captcha_solver is None:
+            return False
+        return callable(getattr(self.session, "screenshot_captcha", None)) and callable(
+            getattr(self.session, "fill_text", None)
+        )
+
+    def _try_llm_captcha_solve(
+        self, phase: Phase, snapshot: PageSnapshot, *, reason: str
+    ) -> PageSnapshot | None:
+        """Answer a typed text CAPTCHA with the local model; bounded attempts.
+
+        Returns the refreshed snapshot when the challenge clears, else None so
+        the caller can fall back to the human pause or skip the account.
+        Only typed-answer challenges qualify; checkbox-only widgets have no
+        input field and return None immediately.
+        """
+        attempts = max(1, int(self.policy.captcha_llm_attempts or 1))
+        for attempt in range(1, attempts + 1):
+            image: bytes | None = None
+            shot = getattr(self.session, "screenshot_captcha", None)
+            if callable(shot):
+                try:
+                    image = shot()
+                except Exception:  # noqa: BLE001 - screenshot is best-effort
+                    image = None
+            hint = captcha_challenge_hint(snapshot)
+            if not image and not hint:
+                self.record(phase.value, "captcha_llm", "no_widget", f"attempt={attempt} {reason}"[:200])
+                return None
+            target = find_captcha_input(snapshot)
+            if target is None:
+                # Checkbox/anchor widgets (reCAPTCHA, Turnstile) need a human.
+                self.record(phase.value, "captcha_llm", "no_input", f"attempt={attempt} {reason}"[:200])
+                return None
+            try:
+                answer = self.captcha_solver.solve(image, hint=hint, kind=snapshot.detected_captcha or "")
+            except Exception as exc:  # noqa: BLE001 - solver failures are non-fatal
+                self.record(phase.value, "captcha_llm", "solver_error", f"attempt={attempt} {type(exc).__name__}"[:200])
+                return None
+            if not answer:
+                self.record(phase.value, "captcha_llm", "no_answer", f"attempt={attempt} {reason}"[:200])
+                return None
+            try:
+                self.session.fill_text(target.ref, answer)
+            except Exception as exc:  # noqa: BLE001
+                self.record(phase.value, "captcha_llm", "fill_error", f"attempt={attempt} {type(exc).__name__}"[:200])
+                return None
+            self.record(phase.value, "captcha_llm", "answered", f"attempt={attempt} len={len(answer)}")
+            form = find_login_form(snapshot)
+            anchor = (form.identifier or form.password) if form is not None else None
+            embedded = (
+                anchor is not None
+                and target.form >= 0
+                and anchor.form >= 0
+                and target.form == anchor.form
+            )
+            if embedded:
+                # The CAPTCHA field lives inside the login form and is validated on submit.
+                # Leave it filled and let the normal form flow continue; do not submit early.
+                self.record(phase.value, "captcha_llm", "answered_embedded", f"attempt={attempt}")
+                try:
+                    return self.session.snapshot(self.box)
+                except Exception:  # noqa: BLE001
+                    return None
+            # Standalone challenge page: submit and watch for the challenge to clear.
+            try:
+                self.session.press_key("Enter", target.ref)
+            except Exception:  # noqa: BLE001 - some forms auto-submit on input; the wait loop below decides
+                pass
+            cleared = self._wait_for_captcha_clear(phase, snapshot)
+            if cleared is not None:
+                return cleared
+            # Retry with a fresh snapshot (the site may serve a new challenge).
+            try:
+                snapshot = self.session.snapshot(self.box)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _wait_for_captcha_clear(self, phase: Phase, before: PageSnapshot) -> PageSnapshot | None:
+        """Poll until a solved CAPTCHA clears; extend the account deadline by the wait."""
+        wait_s = max(4.0, float(self.policy.captcha_llm_wait_s or 12.0))
+        started = time.monotonic()
+        end = started + wait_s
+        try:
+            while time.monotonic() < end:
+                self.session.wait(800)
+                try:
+                    snap = self.session.snapshot(self.box)
+                except Exception:  # noqa: BLE001
+                    continue
+                if snap.blocked_navigation or snap.detected_error_page:
+                    return snap
+                if snap.detected_captcha is None:
+                    self.record(phase.value, "captcha_llm", "cleared", f"waited={int(time.monotonic() - started)}s")
+                    return snap
+            self.record(phase.value, "captcha_llm", "timeout", f"waited={int(wait_s)}s")
+        finally:
+            if self.deadline is not None:
+                self.deadline += time.monotonic() - started
+        return None
+
+    def _resolve_captcha(
+        self,
+        phase: Phase,
+        snapshot: PageSnapshot,
+        *,
+        reason: str,
+        after_submit: bool = False,
+    ) -> PageSnapshot | None:
+        """Local-model solve first, then the passive human pause as fallback."""
+        if self._can_solve_captcha_with_llm():
+            cleared = self._try_llm_captcha_solve(phase, snapshot, reason=reason)
+            if cleared is not None:
+                return cleared
+        return self._wait_for_human_captcha_solve(phase, snapshot, reason=reason, after_submit=after_submit)
 
     def _wait_for_human_captcha_solve(
         self,
@@ -327,8 +455,10 @@ class SiteFlows:
 
     def _check_gate(self, phase: Phase, snapshot: PageSnapshot) -> tuple[PageSnapshot, LoginResult | None]:
         gated = self._gate(snapshot)
-        if gated is not None and gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
-            cleared = self._wait_for_human_captcha_solve(phase, snapshot, reason=gated.reason)
+        if gated is not None and gated.outcome is LoginOutcome.CAPTCHA and (
+            self._can_pause_for_captcha() or self._can_solve_captcha_with_llm()
+        ):
+            cleared = self._resolve_captcha(phase, snapshot, reason=gated.reason)
             if cleared is not None:
                 return cleared, self._gate(cleared)
         return snapshot, gated
@@ -337,8 +467,10 @@ class SiteFlows:
         gated = self._gate(snapshot)
         if gated is None:
             return None
-        if gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
-            cleared = self._wait_for_human_captcha_solve(Phase.LOGIN, snapshot, reason=gated.reason)
+        if gated.outcome is LoginOutcome.CAPTCHA and (
+            self._can_pause_for_captcha() or self._can_solve_captcha_with_llm()
+        ):
+            cleared = self._resolve_captcha(Phase.LOGIN, snapshot, reason=gated.reason)
             if cleared is not None and self._gate(cleared) is None:
                 return None
         code = "CAPTCHA" if gated.outcome is LoginOutcome.CAPTCHA else gated.outcome.value
@@ -476,8 +608,10 @@ class SiteFlows:
                         walls_waited += 1  # "Just a moment..." interstitials often clear by themselves
                         self.session.wait(3000)
                         continue
-                    if gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
-                        cleared = self._wait_for_human_captcha_solve(phase, snapshot, reason=gated.reason)
+                    if gated.outcome is LoginOutcome.CAPTCHA and (
+                        self._can_pause_for_captcha() or self._can_solve_captcha_with_llm()
+                    ):
+                        cleared = self._resolve_captcha(phase, snapshot, reason=gated.reason)
                         if cleared is not None:
                             snapshot = cleared
                             gated = self._gate(snapshot)
@@ -706,7 +840,7 @@ class SiteFlows:
             if snapshot.detected_mfa_challenge:
                 return LoginResult(LoginOutcome.MFA, f"passwordless_or_code_login:{snapshot.detected_mfa_challenge}")
             if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
-                cleared = self._wait_for_human_captcha_solve(
+                cleared = self._resolve_captcha(
                     phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
                 )
                 if cleared is not None:
@@ -718,7 +852,7 @@ class SiteFlows:
                 return LoginResult(LoginOutcome.MFA, "passwordless_or_email_link_login")
             if time.monotonic() > deadline:
                 if snapshot.invisible_captcha:
-                    cleared = self._wait_for_human_captcha_solve(
+                    cleared = self._resolve_captcha(
                         phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
                     )
                     if cleared is not None:
@@ -765,7 +899,7 @@ class SiteFlows:
             if snapshot.detected_error_page:
                 return LoginResult(LoginOutcome.UNKNOWN, "browser_error_page_after_submit", submitted=True)
             if snapshot.detected_captcha:
-                cleared = self._wait_for_human_captcha_solve(
+                cleared = self._resolve_captcha(
                     phase, snapshot, reason=f"captcha_after_submit:{snapshot.detected_captcha}", after_submit=True
                 )
                 if cleared is not None:
@@ -814,7 +948,7 @@ class SiteFlows:
                         LoginOutcome.UNSUPPORTED, "extra_identifier_required", submitted=True, totp_used=totp_used
                     )
                 if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
-                    cleared = self._wait_for_human_captcha_solve(
+                    cleared = self._resolve_captcha(
                         phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
                     )
                     if cleared is not None:
@@ -875,7 +1009,7 @@ class SiteFlows:
             early_static_exit = static_form_polls >= 3 and (time.monotonic() - started) >= 3.5
             if time.monotonic() > deadline or early_static_exit:
                 if form is not None and snapshot.invisible_captcha:
-                    cleared = self._wait_for_human_captcha_solve(
+                    cleared = self._resolve_captcha(
                         phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
                     )
                     if cleared is not None:

@@ -223,6 +223,7 @@ class UpliftHarness:
         browser_factory: BrowserFactory,
         llm: Any | None = None,
         nav_llm: Any | None = None,
+        captcha_solver: Any | None = None,
         policy: RunPolicy | None = None,
         flows_factory: Callable[..., Any] | None = None,
         network_check: Callable[[], bool] | None = None,
@@ -231,6 +232,7 @@ class UpliftHarness:
         self.state = state
         self.llm = llm
         self.nav_llm = nav_llm
+        self.captcha_solver = captcha_solver
         self.browser_factory = browser_factory
         self.policy = policy or RunPolicy()
         self.flows_factory = flows_factory or SiteFlows
@@ -446,6 +448,7 @@ class UpliftHarness:
                                 record=lambda *args, **kwargs: None,
                                 planner=None,
                                 nav_planner=self.nav_llm or self.llm,
+                                captcha_solver=self.captcha_solver,
                                 deadline=time.monotonic() + min(self.policy.account_timeout_s, 150),
                             )
                             located = flows.locate_login()
@@ -582,6 +585,7 @@ class UpliftHarness:
             record=ctx.record,
             planner=self.llm,
             nav_planner=self.nav_llm or self.llm,
+            captcha_solver=self.captcha_solver,
             deadline=deadline or ctx.deadline,
             submission_budget=ctx.budget,
         )
