@@ -3421,3 +3421,20 @@ def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeyp
     summary = op.discover_reused_logins()
     assert [t.item_id for t in summary.targets] == ["has-pw"]
     assert summary.skipped_out_of_scope == 1
+
+    # 5. _extract_urls promotes safe updated-redirect URLs ahead of legacy URLs (ignoring parked ones).
+    old_url = "https://old.example/"
+    item_redir = _SdkItem(
+        id="u1",
+        vault_id="v1",
+        title="Rebranded",
+        websites=[
+            _SdkWebsite(old_url, "website"),
+            _SdkWebsite("https://leasetoown.com/", "updated-redirect"),
+            _SdkWebsite("https://newbrand.example/", "updated-redirect"),
+        ],
+        fields=[],
+    )
+    extracted = OnePasswordAdapter._extract_urls(item_redir)
+    assert extracted[0] == "https://newbrand.example/"
+    assert old_url in extracted

@@ -20,7 +20,7 @@ from typing import Any, Callable, Coroutine, TypeVar
 
 from rotato.models import AccountCredentials, AccountTarget
 from rotato.redaction import SecretBox
-from rotato.scope import evaluate_url_scope
+from rotato.scope import evaluate_url_scope, is_safe_redirect_domain_update
 from rotato.vault import (
     MIN_PASSWORD_LENGTH,
     PREVIOUS_FIELD_LABEL,
@@ -337,12 +337,18 @@ class OnePasswordAdapter:
 
     @staticmethod
     def _extract_urls(item: Any) -> list[str]:
-        urls: list[str] = []
+        preferred: list[str] = []
+        regular: list[str] = []
         for entry in getattr(item, "websites", None) or []:
             url = str(getattr(entry, "url", "") or "").strip()
-            if url:
-                urls.append(url)
-        return urls
+            if not url:
+                continue
+            label = str(getattr(entry, "label", "") or "").strip().lower()
+            if label == "updated-redirect" and is_safe_redirect_domain_update(url).allowed:
+                preferred.append(url)
+            else:
+                regular.append(url)
+        return [*preferred, *regular]
 
     @classmethod
     def _detect_mfa_flags(cls, item: Any) -> tuple[bool, bool, str | None]:
