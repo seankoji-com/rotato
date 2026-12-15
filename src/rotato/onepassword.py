@@ -20,7 +20,7 @@ from typing import Any, Callable, Coroutine, TypeVar
 
 from rotato.models import AccountCredentials, AccountTarget
 from rotato.redaction import SecretBox
-from rotato.scope import evaluate_url_scope
+from rotato.scope import evaluate_url_scope, is_safe_redirect_domain_update
 from rotato.vault import (
     MIN_PASSWORD_LENGTH,
     PREVIOUS_FIELD_LABEL,
@@ -284,6 +284,37 @@ class OnePasswordAdapter:
             return item
         return self._bridge.call(lambda client: client.items.put(item))
 
+    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
+        """Append a redirected HTTPS URL to the item's websites list (preserving existing URLs) with readback."""
+        clean = (url or "").strip()
+        if not clean.startswith("https://"):
+            raise OnePasswordError("Refusing to add non-HTTPS website URL to 1Password item")
+        if self.dry_run:
+            return True
+        item = self.get_item(item_id, vault_id)
+        existing_urls = self._extract_urls(item)
+        norm_new = clean.rstrip("/").lower()
+        if any(u.rstrip("/").lower() == norm_new for u in existing_urls):
+            return False
+        try:
+            from onepassword.types import AutofillBehavior, Website
+        except ImportError as exc:
+            raise OnePasswordError("onepassword-sdk is required to update website URLs") from exc
+        websites = list(getattr(item, "websites", None) or [])
+        websites.append(
+            Website(
+                url=clean,
+                label="updated-redirect",
+                autofillBehavior=AutofillBehavior.ANYWHEREONWEBSITE,
+            )
+        )
+        item.websites = websites
+        self.put_item(item)
+        verify = self.get_item(item_id, vault_id)
+        if not any(u.rstrip("/").lower() == norm_new for u in self._extract_urls(verify)):
+            raise OnePasswordError(f"Website URL update readback check failed for item {item_id}")
+        return True
+
     def archive_item(self, item_id: str, vault_id: str) -> None:
         """Move an item to 1Password's reversible Archive (never permanently deletes)."""
         if self.dry_run:
@@ -306,12 +337,18 @@ class OnePasswordAdapter:
 
     @staticmethod
     def _extract_urls(item: Any) -> list[str]:
-        urls: list[str] = []
+        preferred: list[str] = []
+        regular: list[str] = []
         for entry in getattr(item, "websites", None) or []:
             url = str(getattr(entry, "url", "") or "").strip()
-            if url:
-                urls.append(url)
-        return urls
+            if not url:
+                continue
+            label = str(getattr(entry, "label", "") or "").strip().lower()
+            if label == "updated-redirect" and is_safe_redirect_domain_update(url).allowed:
+                preferred.append(url)
+            else:
+                regular.append(url)
+        return [*preferred, *regular]
 
     @classmethod
     def _detect_mfa_flags(cls, item: Any) -> tuple[bool, bool, str | None]:
@@ -548,6 +585,7 @@ class OnePasswordAdapter:
                     "scope": scope_decision,
                     "has_totp": has_totp,
                     "has_passkey": has_passkey,
+                    "has_password": bool(password),
                     "pw_cluster": pw_cluster,
                 }
             )
@@ -568,6 +606,9 @@ class OnePasswordAdapter:
 
             scope = entry["scope"]
             if not scope.allowed:
+                skipped_out_of_scope += 1
+                continue
+            if not entry["has_password"]:
                 skipped_out_of_scope += 1
                 continue
             if entry["has_totp"] or entry["has_passkey"]:

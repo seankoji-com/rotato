@@ -31,6 +31,9 @@ class VirtualSite:
     cookie_banner: bool = False
     recaptcha_badge: bool = False
     captcha_widget: bool = False
+    # Typed-answer CAPTCHA: expected answer text. When set, the login form renders a
+    # text-input challenge and POST /login rejects submissions whose answer is wrong.
+    captcha_text: str = ""
     bot_wall: bool = False
     mfa_on_login: bool = False
     login_redirect_host: str = ""
@@ -112,6 +115,8 @@ class VirtualRouter:
                 return self._redirect(f"https://{site.login_redirect_host}/sso/start")
             return 200, {}, self._login(site)
         if path == "/login" and method == "POST":
+            if site.captcha_text and form.get("captcha", "").strip().lower() != site.captcha_text.lower():
+                return 200, {}, self._login(site, error="Wrong characters. Please try again.")
             site.login_attempts += 1
             if form.get("username") == site.username and form.get("password") == site.password:
                 if site.mfa_on_login or site.totp_active:
@@ -248,6 +253,16 @@ class VirtualRouter:
             if site.captcha_widget
             else ""
         )
+        captcha_typed = ""
+        if site.captcha_text:
+            captcha_typed = (
+                "<div class='captcha-challenge'>"
+                "<iframe title='captcha' src='https://cdn.captcha-delivery.com/img.png' "
+                "width='300' height='100'></iframe>"
+                f"<p>Type the characters shown: <b>{html.escape(site.captcha_text.upper())}</b></p>"
+                "<label>Type the characters <input type='text' name='captcha' autocomplete='off'></label>"
+                "</div>"
+            )
         if site.layout == "identifier_first":
             body = (
                 f"{self._chrome(site)}<h1>Sign in</h1>{alert}"
@@ -279,7 +294,7 @@ class VirtualRouter:
             "<form method='post' action='/login'>"
             "<label>Email <input type='email' name='username' autocomplete='username'></label>"
             "<label>Password <input type='password' name='password' autocomplete='current-password'></label>"
-            f"{captcha}<button type='submit'>Log in</button></form>"
+            f"{captcha}{captcha_typed}<button type='submit'>Log in</button></form>"
             "<a href='/forgot'>Forgot your password?</a>"
         )
         return _page("Log in", body)

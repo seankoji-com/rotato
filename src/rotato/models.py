@@ -21,6 +21,7 @@ class AccountState(StrEnum):
     COMPLETED_PASSWORD_ROTATED = "COMPLETED_PASSWORD_ROTATED"
     COMPLETED_TOTP_AND_PASSWORD = "COMPLETED_TOTP_AND_PASSWORD"
     COMPLETED_TOTP_ONLY = "COMPLETED_TOTP_ONLY"
+    DOMAIN_UPDATED = "DOMAIN_UPDATED"
     SKIPPED_OUT_OF_SCOPE = "SKIPPED_OUT_OF_SCOPE"
     SKIPPED_HAS_MFA = "SKIPPED_HAS_MFA"
     SKIPPED_MFA_CHALLENGE = "SKIPPED_MFA_CHALLENGE"
@@ -41,6 +42,8 @@ class AccountState(StrEnum):
         """Operator-facing bucket: completed, skipped, manual, retry, attention or pending."""
         if self.value.startswith("COMPLETED_"):
             return "completed"
+        if self is AccountState.DOMAIN_UPDATED:
+            return "updated"
         if self.value.startswith("SKIPPED_"):
             return "skipped"
         if self is AccountState.FAILED_NO_CHANGE:
@@ -59,7 +62,9 @@ class AccountState(StrEnum):
     @property
     def is_terminal(self) -> bool:
         """A terminal row is never picked up again by the same engine version."""
-        return self.category in {"completed", "skipped", "manual"} or self is AccountState.NEEDS_HUMAN_RECOVERY
+        return (
+            self.category in {"completed", "updated", "skipped", "manual"} or self is AccountState.NEEDS_HUMAN_RECOVERY
+        )
 
 
 class FailureClass(StrEnum):
@@ -297,7 +302,10 @@ class PageSnapshot:
     dialog_open: bool = False
     dialog_text: str = ""
     blocked_navigation: str | None = None
+    blocked_navigation_url: str | None = None
     http_status: int | None = None
+    invisible_captcha: str | None = None
+    page_busy: bool = False
 
     @property
     def fingerprint(self) -> str:
@@ -400,13 +408,24 @@ class RunPolicy:
     max_attempts_per_account: int = 2
     max_login_nav_clicks: int = 3
     max_nav_hops: int = 6
-    login_result_timeout_s: float = 15.0
+    login_result_timeout_s: float = 9.0
+    busy_wait_cap_s: float = 15.0
     halt_on_needs_human_recovery: bool = True
     enable_totp_enrollment: bool = True
     archive_non_functional: bool = False
     password_length: int = 20
     dry_run: bool = False
     headless: bool = True
-    headed_fallback_on_bot_wall: bool = True
+    headed_fallback_on_bot_wall: bool = False
+    pause_on_captcha: bool = False
+    captcha_wait_s: float = 120.0
+    # Local-model CAPTCHA handoff: solve typed text-answer CAPTCHAs with the
+    # configured local model instead of blocking rotation. No-op when no
+    # solver is wired or the challenge has no typed-answer field.
+    solve_captchas_with_llm: bool = True
+    captcha_llm_attempts: int = 2
+    captcha_llm_wait_s: float = 12.0
+    workers: int = 1
+    cdp_url: str | None = None
     extra_denied_domains: tuple[str, ...] = field(default_factory=tuple)
     extra_allowed_domains: tuple[str, ...] = field(default_factory=tuple)

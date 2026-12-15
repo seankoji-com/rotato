@@ -284,7 +284,7 @@ class PhaseAgent:
                         actions_since_password += 1
                     self.record(phase.value, "press_key", "ok", key, action.ref)
                 else:  # WAIT
-                    self.session.wait(1500)
+                    self.session.wait(3500 if len(snapshot.elements) == 0 else 1500)
                     self.record(phase.value, "wait", "ok", action.reason)
                 entry["result"] = "ok"
                 consecutive_errors = 0

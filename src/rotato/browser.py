@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any, Callable, Protocol
+from urllib.parse import urlparse, urlsplit
 
 from rotato.classify import (
     BASE32_BLOCK_RE,
@@ -76,13 +78,55 @@ TRANSIENT_PAGE_ERRORS = (
     "Target closed",
 )
 
+PLAYWRITER_DEFAULT_CDP_URL = "ws://127.0.0.1:19988/cdp/rotato"
+
+
+def redact_cdp_url(url: str) -> str:
+    """Return a log-safe CDP URL with query parameters, fragments, and userinfo removed."""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return "<invalid-cdp-url>"
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}{parts.path}"
+
+
+def is_local_cdp_url(url: str) -> bool:
+    """True only when a CDP endpoint points at loopback (127.0.0.1 / localhost / ::1)."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"ws", "wss", "http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_turnstile_src(src: str) -> bool:
+    """True when an iframe src points at Cloudflare's Turnstile challenge host.
+
+    Parsed-hostname equality (not substring matching) so a lookalike host such as
+    ``challenges.cloudflare.com.evil.test`` or the string buried in a query parameter
+    cannot masquerade as a Turnstile frame.
+    """
+    try:
+        host = (urlparse(src).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "challenges.cloudflare.com"
+
 
 class NavigationBlocked(PermissionError):
     """A top-level navigation left the account's allowed domains and was refused."""
 
-    def __init__(self, reason: str, domain: str = "") -> None:
+    def __init__(self, reason: str, domain: str = "", url: str = "") -> None:
         super().__init__(reason)
         self.domain = domain
+        self.url = url
 
 
 class SiteUnreachable(RuntimeError):
@@ -109,6 +153,13 @@ class ActionFailed(RuntimeError):
     """A click or fill could not be carried out on the page."""
 
 
+def _is_target_closed_error(exc: BaseException) -> bool:
+    if "TargetClosed" in type(exc).__name__:
+        return True
+    msg = str(exc).lower()
+    return "target page, context or browser has been closed" in msg or "connection closed" in msg
+
+
 class BrowserSession(Protocol):
     """Protocol implemented by PlaywrightSession and test fakes."""
 
@@ -117,7 +168,12 @@ class BrowserSession(Protocol):
     def settle(self, timeout_ms: int = 6000) -> None: ...
     def click(self, ref: str) -> None: ...
     def fill_secret(self, ref: str, handle: SecretHandle, secret_box: SecretBox) -> int: ...
+    def fill_text(self, ref: str, value: str) -> int: ...
+    def screenshot_captcha(self) -> bytes | None: ...
     def press_key(self, key: str, ref: str | None = None) -> None: ...
+    @property
+    def is_headless(self) -> bool: ...
+    def bring_to_front(self) -> None: ...
     def wait(self, ms: int = 1500) -> None: ...
     def close(self) -> None: ...
 
@@ -252,7 +308,11 @@ DOM_SNAPSHOT_JS = r"""
     const titleAttr = el.getAttribute('title') || '';
     if (titleAttr) return titleAttr;
     const tag = el.tagName.toLowerCase();
-    if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+    const inputType = tag === 'input' ? (el.getAttribute('type') || '').toLowerCase() : '';
+    const isButtonInput = tag === 'input' && (
+      inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image'
+    );
+    if ((tag === 'input' && !isButtonInput) || tag === 'select' || tag === 'textarea') {
       const prev = el.previousElementSibling;
       if (prev && !prev.matches('input, button, select, textarea')) {
         const pt = (prev.innerText || prev.textContent || '').replace(/\s+/g, ' ').trim();
@@ -291,8 +351,9 @@ DOM_SNAPSHOT_JS = r"""
   const known = new Set(opts.knownPath === herePath ? (opts.known || []) : []);
   const keyOf = (d) => d.tag + '|' + d.input_type + '|' + (d.label || d.text || d.name).slice(0, 40).toLowerCase() + '|' + d.href.slice(0, 60);
 
-  const SEL = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"]';
-  const AUTH_RE = /log\s?-?in|sign\s?-?in|sign\s?-?out|log\s?-?out|account|password|security|profile|settings|register|sign\s?-?up|continue|next|submit|save|update|e-?mail|two|2fa|authenticat|verify|passkey/i;
+  const SEL = 'a, button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="switch"], [onclick], [aria-haspopup], [aria-expanded]';
+  const AUTH_RE = /log\s?-?in|sign\s?-?in|sign\s?-?out|log\s?-?out|account|password|security|profile|settings|personal|options|tools|preferences|web\s?ui|register|sign\s?-?up|continue|next|submit|save|update|edit|change|e-?mail|two|2fa|authenticat|verify|passkey/i;
+  const MENU_CLS_RE = /(?:menu|dropdown|nav|tab|popover)[_-]?item/i;
   const forms = new Map();
   const formIndex = (el) => {
     const f = el.form || el.closest('form');
@@ -300,11 +361,25 @@ DOM_SNAPSHOT_JS = r"""
     if (!forms.has(f)) forms.set(f, forms.size);
     return forms.get(f);
   };
+  const isClickableFallback = (el, tag) => {
+    if (tag !== 'li' && tag !== 'div' && tag !== 'span') return false;
+    if (el.querySelector('input, button, a, select, textarea')) return false;
+    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 50) return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!MENU_CLS_RE.test(cls) && !AUTH_RE.test(txt)) return false;
+    try { return getComputedStyle(el).cursor === 'pointer'; } catch { return false; }
+  };
   const found = [];
   const passwordForms = new Set();
   order.forEach((el, domIndex) => {
-    if (!el.matches(SEL)) return;
     const tag = el.tagName.toLowerCase();
+    const matched = el.matches(SEL);
+    if (!matched && !isClickableFallback(el, tag)) return;
+    if (tag === 'a' && !el.hasAttribute('href') && !el.hasAttribute('onclick') && !el.getAttribute('title')) {
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (!txt && !el.querySelector('img[alt], svg')) return;
+    }
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'hidden') return;
     const rect = visibleRect(el, tag === 'input' || tag === 'select' || tag === 'textarea');
@@ -377,6 +452,13 @@ DOM_SNAPSHOT_JS = r"""
     '.warning, .notice, .message, .success, .invalid-feedback, .form-error, .field-error, .help-block, ' +
     '[class*="error" i], [class*="alert" i], [class*="success" i], [class*="notice" i], [class*="invalid" i]',
     10, 600);
+  for (const item of found) {
+    if (notices.length >= 12) break;
+    const el = item.el;
+    if (!el.willValidate || !el.validity || el.validity.valid || el.validity.valueMissing) continue;
+    const vm = clip(el.validationMessage || '', 240);
+    if (vm && !notices.includes(vm)) notices.push(vm);
+  }
 
   const iframes = order.filter((n) => n.tagName === 'IFRAME').slice(0, 30).map((f) => {
     const rect = visibleRect(f);
@@ -417,6 +499,18 @@ DOM_SNAPSHOT_JS = r"""
     }
   }
 
+  const hasEmptyHiddenCaptcha = order.some(
+    (n) => n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'hidden' &&
+           /^(?:captcha|cf-turnstile-response|h-captcha-response|g-recaptcha-response)$/i.test(n.getAttribute('name') || '') &&
+           !(n.value || '').trim()
+  );
+
+  const pageBusy = (
+    document.documentElement?.getAttribute('aria-busy') === 'true' ||
+    body?.getAttribute('aria-busy') === 'true' ||
+    order.some((n) => n.getAttribute && n.getAttribute('aria-busy') === 'true' && !!visibleRect(n))
+  );
+
   let bodyText = body ? (body.innerText || '') : '';
   for (const sr of shadowRoots) {
     for (const c of sr.children) { if (c.innerText) bodyText += '\n' + c.innerText; }
@@ -426,7 +520,7 @@ DOM_SNAPSHOT_JS = r"""
     title: document.title || '',
     readyState: document.readyState,
     headings, notices, elements, iframes, otpSources,
-    dialogOpen, dialogText, logoutVisible, logoutHidden,
+    dialogOpen, dialogText, logoutVisible, logoutHidden, hasEmptyHiddenCaptcha, pageBusy,
     bodyText: bodyText.slice(0, 30000),
     elementCount: found.length,
     keys: found.slice(0, 800).map((item) => item.key),
@@ -447,12 +541,18 @@ class PlaywrightSession:
         extra_allowed_domains: tuple[str, ...] = (),
         extra_denied_domains: tuple[str, ...] = (),
         local_site_handler: Any | None = None,
+        is_headless: bool = True,
+        shared_context: Any | None = None,
     ) -> None:
         self._pinned_domain = pinned_domain
         self._extra_allowed = tuple(extra_allowed_domains)
         self._extra_denied = tuple(extra_denied_domains)
         self._local = local_site_handler
+        self._is_cdp_tab = shared_context is not None
+        self._owns_context = shared_context is None
+        self._is_headless = False if self._is_cdp_tab else is_headless
         self._blocked: list[ScopeDecision] = []
+        self._blocked_urls: list[str] = []
         self._dialog_messages: list[str] = []
         self._last_status: int | None = None
         self._secrets_filled: bool = False
@@ -461,15 +561,24 @@ class PlaywrightSession:
         # baseline appeared later, as the result of something the harness did.
         self._baseline: tuple[str, list[str]] = ("", [])
         self._pages: list[Any] = []
-        self._context = browser.new_context(
-            locale="en-AU",
-            timezone_id="Australia/Sydney",
-            viewport={"width": 1366, "height": 900},
-            accept_downloads=False,
-        )
-        self._context.route("**/*", self._route_guard)
-        self._context.on("page", self._on_page)
-        self._page = self._context.new_page()
+        if shared_context is not None:
+            # Playwriter / real Chrome CDP mode: open one dedicated tab in the user's existing Chrome
+            # and scope route guards strictly to this tab (and its popups) without touching other tabs.
+            self._context = shared_context
+            self._page = self._context.new_page()
+            self._page.route("**/*", self._route_guard)
+            self._page.on("popup", self._on_page)
+            self._attach(self._page)
+        else:
+            self._context = browser.new_context(
+                locale="en-AU",
+                timezone_id="Australia/Sydney",
+                viewport={"width": 1366, "height": 900},
+                accept_downloads=False,
+            )
+            self._context.route("**/*", self._route_guard)
+            self._context.on("page", self._on_page)
+            self._page = self._context.new_page()
 
     # -- scope -----------------------------------------------------------------
 
@@ -496,6 +605,8 @@ class PlaywrightSession:
                     decision = self._decide(req.url, require_https=secrets_filled)
                     if not decision.allowed:
                         self._blocked.append(decision)
+                        if hasattr(self, "_blocked_urls"):
+                            self._blocked_urls.append(str(req.url or ""))
                         route.abort("blockedbyclient")
                         return
             elif secrets_filled and is_write:
@@ -504,6 +615,8 @@ class PlaywrightSession:
                 if url.lower().startswith("http://"):
                     decision = self._decide(url, require_https=True)
                     self._blocked.append(decision)
+                    if hasattr(self, "_blocked_urls"):
+                        self._blocked_urls.append(url)
                     route.abort("blockedbyclient")
                     return
             if self._local is not None:
@@ -521,15 +634,22 @@ class PlaywrightSession:
             decision = self._decide(url)
             if not decision.allowed:
                 self._blocked.append(decision)
+                self._blocked_urls.append(url)
                 return decision
         return None
 
     def _on_page(self, page: Any) -> None:
         self._pages.append(page)
+        if getattr(self, "_is_cdp_tab", False):
+            try:
+                page.route("**/*", self._route_guard)
+            except Exception:  # noqa: BLE001
+                pass
         self._attach(page)
 
     def _attach(self, page: Any) -> None:
         page.set_default_timeout(10_000)
+        page.set_default_navigation_timeout(15_000)
         page.on("dialog", self._on_dialog)
         page.on("response", self._on_response)
 
@@ -566,6 +686,16 @@ class PlaywrightSession:
             except Exception:  # noqa: BLE001
                 pass
             url = page.url or ""
+            if url in {"", "about:blank"}:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not page.is_closed():
+                    url = page.url or ""
+                    if url not in {"", "about:blank"}:
+                        break
+                    try:
+                        page.wait_for_timeout(150)
+                    except Exception:  # noqa: BLE001
+                        break
             if url.startswith("http") and self._decide(url).allowed:
                 self._page = page
                 break
@@ -596,17 +726,19 @@ class PlaywrightSession:
     def goto(self, url: str) -> int | None:
         decision = self._decide(url)
         if not decision.allowed:
-            raise NavigationBlocked(decision.reason, decision.registrable_domain)
+            raise NavigationBlocked(decision.reason, decision.registrable_domain, url)
         self._blocked.clear()
+        self._blocked_urls.clear()
         self._last_status = None
         try:
-            response = self._page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            response = self._page.goto(url, wait_until="domcontentloaded", timeout=15_000)
         except Exception as exc:  # noqa: BLE001 - classified below
             message = str(exc)
             if self._blocked:
                 last = self._blocked[-1]
+                last_url = self._blocked_urls[-1] if self._blocked_urls else ""
                 raise NavigationBlocked(
-                    f"redirected_off_domain:{last.registrable_domain}", last.registrable_domain
+                    f"redirected_off_domain:{last.registrable_domain}", last.registrable_domain, last_url
                 ) from None
             for code in LOCAL_NETWORK_ERRORS:
                 if code in message:
@@ -626,8 +758,9 @@ class PlaywrightSession:
                     pass
                 off = self._check_committed_url()
                 if off is not None:
+                    last_url = self._blocked_urls[-1] if self._blocked_urls else ""
                     raise NavigationBlocked(
-                        f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain
+                        f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain, last_url
                     ) from None
                 return self._last_status
             raise SiteUnreachable(f"navigation_error:{type(exc).__name__}") from None
@@ -635,7 +768,8 @@ class PlaywrightSession:
             self._last_status = int(response.status)
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            last_url = self._blocked_urls[-1] if self._blocked_urls else ""
+            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain, last_url)
         return self._last_status
 
     def settle(self, timeout_ms: int = 6000) -> None:
@@ -650,11 +784,23 @@ class PlaywrightSession:
         while time.monotonic() < deadline:
             try:
                 current = self._page.evaluate(
-                    "() => [location.href, document.querySelectorAll('*').length, document.readyState]"
+                    "() => {"
+                    "  let busy = document.documentElement?.getAttribute('aria-busy') === 'true'"
+                    "    || document.body?.getAttribute('aria-busy') === 'true';"
+                    "  if (!busy) {"
+                    "    for (const el of document.querySelectorAll('[aria-busy=\"true\"]')) {"
+                    "      const s = getComputedStyle(el);"
+                    "      if (s.display === 'none' || s.visibility === 'hidden') continue;"
+                    "      const r = el.getBoundingClientRect();"
+                    "      if (r.width > 0 && r.height > 0) { busy = true; break; }"
+                    "    }"
+                    "  }"
+                    "  return [location.href, document.querySelectorAll('*').length, document.readyState, busy];"
+                    "}"
                 )
             except Exception:  # noqa: BLE001 - mid-navigation
                 current = None
-            if current is not None and current == previous and current[2] != "loading":
+            if current is not None and current == previous and current[2] != "loading" and not current[3]:
                 stable += 1
                 if stable >= 2:
                     return
@@ -662,7 +808,7 @@ class PlaywrightSession:
                 stable = 0
             previous = current
             try:
-                self._page.wait_for_timeout(300)
+                self._page.wait_for_timeout(150)
             except Exception:  # noqa: BLE001
                 return
 
@@ -727,6 +873,7 @@ class PlaywrightSession:
             raw["notices"] = list(raw.get("notices") or []) + list(child.get("notices") or [])
             raw["otpSources"] = list(raw.get("otpSources") or []) + list(child.get("otpSources") or [])
             raw["logoutVisible"] = bool(raw.get("logoutVisible")) or bool(child.get("logoutVisible"))
+            raw["pageBusy"] = bool(raw.get("pageBusy")) or bool(child.get("pageBusy"))
         return raw
 
     def _build_snapshot(self, raw: dict[str, Any], secret_box: SecretBox) -> PageSnapshot:
@@ -807,13 +954,19 @@ class PlaywrightSession:
         ):
             error_page = "chrome_error_page"
         blocked: str | None = None
+        blocked_url: str | None = None
         if raw_url.startswith(("http://", "https://")):
             url_decision = self._decide(raw_url)
             if not url_decision.allowed:
                 blocked = url_decision.registrable_domain or url_decision.host or "off_domain"
+                blocked_url = raw_url
                 self._blocked.append(url_decision)
+                if hasattr(self, "_blocked_urls"):
+                    self._blocked_urls.append(raw_url)
         if blocked is None and self._blocked and error_page:
             blocked = self._blocked[-1].registrable_domain
+            blocked_urls = getattr(self, "_blocked_urls", None)
+            blocked_url = blocked_urls[-1] if blocked_urls else None
 
         captcha = detect_captcha(
             url,
@@ -822,6 +975,11 @@ class PlaywrightSession:
             raw.get("iframes") or [],
             element_count=int(raw.get("elementCount", len(elements)) or 0),
         )
+        invisible_captcha: str | None = None
+        if raw.get("hasEmptyHiddenCaptcha"):
+            invisible_captcha = "hidden_captcha_token"
+        elif any(isinstance(f, dict) and _is_turnstile_src(str(f.get("src", ""))) for f in (raw.get("iframes") or [])):
+            invisible_captcha = "invisible_turnstile"
         element_tuple = () if blocked else tuple(elements)
         scrubbed_lines = tuple(lines)
         mfa = detect_mfa_challenge(url, title, headings, tuple(notices), element_tuple, scrubbed_lines)
@@ -849,7 +1007,10 @@ class PlaywrightSession:
             dialog_open=bool(raw.get("dialogOpen", False)),
             dialog_text=dialog_text,
             blocked_navigation=blocked,
+            blocked_navigation_url=blocked_url,
             http_status=self._last_status,
+            invisible_captcha=invisible_captcha,
+            page_busy=bool(raw.get("pageBusy", False)),
         )
 
     # -- actions ---------------------------------------------------------------
@@ -868,6 +1029,8 @@ class PlaywrightSession:
         except ActionFailed:
             raise
         except Exception as exc:  # noqa: BLE001
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
             raise ActionFailed(f"stale_ref:{ref}") from exc
         return locator
 
@@ -891,23 +1054,35 @@ class PlaywrightSession:
             if include_default_submit:
                 action_url = locator.evaluate(
                     """el => {
+                      const resolveAttr = (node, attr) => {
+                        const raw = node && node.getAttribute ? node.getAttribute(attr) : null;
+                        if (!raw) return '';
+                        const t = raw.trim();
+                        if (!t || t.startsWith('#') || /^javascript:/i.test(t)) return '';
+                        try { return new URL(t, node.ownerDocument.baseURI).href; } catch { return t; }
+                      };
                       const f = el.form || (el.closest && el.closest('form'));
                       if (!f) return '';
                       const defBtn = f.querySelector(
                         'button:not([type]):not([disabled]), button[type="submit"]:not([disabled]), ' +
                         'input[type="submit"]:not([disabled])'
                       );
-                      if (defBtn && defBtn.getAttribute('formaction')) return defBtn.formAction || '';
-                      return f.action || '';
+                      return resolveAttr(defBtn, 'formaction') || resolveAttr(f, 'action');
                     }""",
                     timeout=2_000,
                 )
             else:
                 action_url = locator.evaluate(
                     """el => {
-                      if (el.getAttribute && el.getAttribute('formaction')) return el.formAction || '';
+                      const resolveAttr = (node, attr) => {
+                        const raw = node && node.getAttribute ? node.getAttribute(attr) : null;
+                        if (!raw) return '';
+                        const t = raw.trim();
+                        if (!t || t.startsWith('#') || /^javascript:/i.test(t)) return '';
+                        try { return new URL(t, node.ownerDocument.baseURI).href; } catch { return t; }
+                      };
                       const f = el.form || (el.closest && el.closest('form'));
-                      return f ? (f.action || '') : '';
+                      return resolveAttr(el, 'formaction') || resolveAttr(f, 'action');
                     }""",
                     timeout=2_000,
                 )
@@ -922,7 +1097,11 @@ class PlaywrightSession:
     def click(self, ref: str) -> None:
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            raise NavigationBlocked(
+                f"redirected_off_domain:{off.registrable_domain}",
+                off.registrable_domain,
+                str(getattr(self._page, "url", "") or ""),
+            )
         locator = self._locator(ref)
         self._check_submit_destination(locator, include_default_submit=False)
         try:
@@ -932,12 +1111,16 @@ class PlaywrightSession:
         try:
             locator.click(timeout=3_000)
         except Exception as first:  # noqa: BLE001
+            if _is_target_closed_error(first):
+                raise BrowserTransientError(f"browser_target_closed:{type(first).__name__}") from None
             if "Timeout" not in str(first):
                 raise ActionFailed(f"click_failed:{type(first).__name__}") from None
             # Resolved but covered (cookie wall, sticky header, animation): click the element itself.
             try:
                 locator.dispatch_event("click", timeout=2_000)
             except Exception as second:  # noqa: BLE001
+                if _is_target_closed_error(second):
+                    raise BrowserTransientError(f"browser_target_closed:{type(second).__name__}") from None
                 raise ActionFailed(f"click_blocked:{type(second).__name__}") from None
         self._after_action()
 
@@ -956,8 +1139,24 @@ class PlaywrightSession:
         locator = self._locator(ref)
         try:
             meta = locator.evaluate(
-                "el => ({tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || 'text').toLowerCase(), "
-                "formAction: el.form ? (el.form.action || '') : ''})",
+                """el => {
+                  let formAction = '';
+                  const f = el.form;
+                  if (f && f.getAttribute) {
+                    const raw = f.getAttribute('action');
+                    if (raw) {
+                      const t = raw.trim();
+                      if (t && !t.startsWith('#') && !/^javascript:/i.test(t)) {
+                        try { formAction = new URL(t, f.ownerDocument.baseURI).href; } catch { formAction = t; }
+                      }
+                    }
+                  }
+                  return {
+                    tag: el.tagName.toLowerCase(),
+                    type: (el.getAttribute('type') || 'text').toLowerCase(),
+                    formAction,
+                  };
+                }""",
                 timeout=3_000,
             )
         except Exception as exc:  # noqa: BLE001
@@ -979,6 +1178,11 @@ class PlaywrightSession:
         value = secret_box.get(handle)
         self._secrets_filled = True
         try:
+            if getattr(self, "_is_cdp_tab", False):
+                try:
+                    locator.click(timeout=2_000)
+                except Exception:  # noqa: BLE001
+                    pass
             locator.fill(value, timeout=5_000)
             filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
             try:
@@ -987,12 +1191,144 @@ class PlaywrightSession:
                 pass
             return filled_len
         except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value; never re-raise them
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
             raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
+
+    def fill_text(self, ref: str, value: str) -> int:
+        """Type non-secret text (e.g. a CAPTCHA answer) under the same domain and HTTPS guards as fill_secret."""
+        if self._check_committed_url() is not None:
+            raise SecretFillRefused("page_outside_account_domains")
+        page_url = str(getattr(self._page, "url", "") or "")
+        page_decision = self._decide(page_url, require_https=True)
+        if not page_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_page:{page_decision.reason}")
+        frame_url = self._frame_url_for(ref)
+        frame_decision = self._decide(frame_url, require_https=True)
+        if not frame_decision.allowed:
+            raise SecretFillRefused(f"insecure_or_disallowed_frame:{frame_decision.reason}")
+        locator = self._locator(ref)
+        try:
+            meta = locator.evaluate(
+                """el => {
+                  let formAction = '';
+                  const f = el.form;
+                  if (f && f.getAttribute) {
+                    const raw = f.getAttribute('action');
+                    if (raw) {
+                      const t = raw.trim();
+                      if (t && !t.startsWith('#') && !/^javascript:/i.test(t)) {
+                        try { formAction = new URL(t, f.ownerDocument.baseURI).href; } catch { formAction = t; }
+                      }
+                    }
+                  }
+                  return {
+                    tag: el.tagName.toLowerCase(),
+                    type: (el.getAttribute('type') || 'text').toLowerCase(),
+                    formAction,
+                  };
+                }""",
+                timeout=3_000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise ActionFailed(f"element_gone:{type(exc).__name__}") from None
+        form_action = str(meta.get("formAction", "") or "").strip()
+        if form_action:
+            action_decision = self._decide(form_action, require_https=True)
+            if not action_decision.allowed:
+                raise SecretFillRefused(f"insecure_or_disallowed_form_action:{action_decision.reason}")
+        tag, typ = str(meta.get("tag", "")), str(meta.get("type", ""))
+        if tag not in {"input", "textarea"}:
+            raise SecretFillRefused(f"not_a_text_field:{tag}")
+        if tag == "input" and typ == "password":
+            raise SecretFillRefused("non_secret_into_password_field")
+        self._secrets_filled = True
+        try:
+            if getattr(self, "_is_cdp_tab", False):
+                try:
+                    locator.click(timeout=2_000)
+                except Exception:  # noqa: BLE001
+                    pass
+            locator.fill(value, timeout=5_000)
+            filled_len = int(locator.evaluate("el => el.value.length", timeout=3_000))
+            try:
+                locator.evaluate("el => el.dispatchEvent(new Event('blur', {bubbles: true}))", timeout=1_000)
+            except Exception:  # noqa: BLE001 - best-effort validation trigger
+                pass
+            return filled_len
+        except Exception as exc:  # noqa: BLE001 - Playwright call logs can echo the value
+            if _is_target_closed_error(exc):
+                raise BrowserTransientError(f"browser_target_closed:{type(exc).__name__}") from None
+            raise ActionFailed(f"fill_failed:{type(exc).__name__}") from None
+
+    def screenshot_captcha(self) -> bytes | None:
+        """PNG bytes of the visible CAPTCHA widget, or None when no widget is on screen.
+
+        Looks for a CAPTCHA iframe, then a CAPTCHA image/canvas, then a narrow
+        container whose class or id advertises a captcha/challenge (excluding
+        any form or container holding password/email inputs so credentials never
+        enter the screenshot).
+        """
+        handle = None
+        try:
+            handle = self._page.evaluate_handle(
+                """
+                () => {
+                  const patSrc = 'recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|' +
+                    'funcaptcha|arkose|captcha|antibot|bot-detect';
+                  const pats = new RegExp(patSrc, 'i');
+                  const visible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 40 || r.height < 20) return false;
+                    if (r.bottom < 0 || r.top > window.innerHeight) return false;
+                    const cs = getComputedStyle(el);
+                    return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || 1) > 0.05;
+                  };
+                  for (const f of document.querySelectorAll('iframe')) {
+                    const src = f.getAttribute('src') || '';
+                    const title = f.getAttribute('title') || '';
+                    if ((pats.test(src) || pats.test(title)) && visible(f)) return f;
+                  }
+                  for (const img of document.querySelectorAll('img, canvas')) {
+                    const src = img.getAttribute('src') || '';
+                    const alt = img.getAttribute('alt') || '';
+                    const cls = String(img.className || '');
+                    const hit = pats.test(src) || pats.test(alt) || /captcha|challenge/i.test(cls);
+                    if (hit && visible(img)) return img;
+                  }
+                  const sel = '[class*="captcha" i], [id*="captcha" i], [class*="challenge" i]';
+                  for (const el of document.querySelectorAll(sel)) {
+                    if (el.tagName === 'FORM') continue;
+                    if (el.querySelector('input[type="password"], input[type="email"]')) continue;
+                    if (visible(el)) return el;
+                  }
+                  return null;
+                }
+                """
+            )
+        except Exception:  # noqa: BLE001 - screenshot is best-effort
+            return None
+        try:
+            element = handle.as_element()
+            if element is None:
+                return None
+            return element.screenshot(timeout=5_000)
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            try:
+                handle.dispose()
+            except Exception:  # noqa: BLE001
+                pass
 
     def press_key(self, key: str, ref: str | None = None) -> None:
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            raise NavigationBlocked(
+                f"redirected_off_domain:{off.registrable_domain}",
+                off.registrable_domain,
+                str(getattr(self._page, "url", "") or ""),
+            )
         if key not in ALLOWED_KEYS:
             raise ActionFailed(f"key_not_allowed:{key[:20]}")
         if ref:
@@ -1009,6 +1345,31 @@ class PlaywrightSession:
             self._page.keyboard.press(key)
         self._after_action()
 
+    @property
+    def is_headless(self) -> bool:
+        return self._is_headless
+
+    def bring_to_front(self) -> None:
+        """Surface the visible browser window when human assistance (e.g. solving a CAPTCHA) is needed."""
+        if self._is_headless:
+            return
+        if not getattr(self, "_is_cdp_tab", False):
+            try:
+                cdp = self._context.new_cdp_session(self._page)
+                try:
+                    win = cdp.send("Browser.getWindowForTarget")
+                    win_id = win.get("windowId")
+                    if win_id is not None:
+                        cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+                finally:
+                    cdp.detach()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
     def wait(self, ms: int = 1500) -> None:
         try:
             self._page.wait_for_timeout(min(max(ms, 200), 10_000))
@@ -1016,32 +1377,91 @@ class PlaywrightSession:
             return
 
     def close(self) -> None:
-        try:
-            # Drop the route handler first so requests still in flight are not left waiting on it.
-            self._context.unroute_all(behavior="ignoreErrors")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._context.close()
-        except Exception:  # noqa: BLE001
+        if getattr(self, "_owns_context", True):
+            try:
+                # Drop the route handler first so requests still in flight are not left waiting on it.
+                self._context.unroute_all(behavior="ignoreErrors")
+            except Exception:  # noqa: BLE001
+                pass
+            for page in list(self._pages) + [self._page]:
+                try:
+                    if not page.is_closed():
+                        page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                self._context.close()
+            except Exception:  # noqa: BLE001
+                return
             return
+        # Shared Chrome (Playwriter / CDP): unroute and close ONLY tabs we opened; never touch the user's browser.
+        seen_pages: set[int] = set()
+        for page in list(self._pages) + [self._page]:
+            if id(page) in seen_pages:
+                continue
+            seen_pages.add(id(page))
+            try:
+                page.unroute_all(behavior="ignoreErrors")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if not page.is_closed():
+                    page.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class PlaywrightBrowserFactory:
-    """Keeps one Chromium process and hands out a fresh, isolated context per session."""
+    """Keeps one Chromium process per worker thread and hands out a fresh, isolated context per session.
 
-    def __init__(self, *, local_site_factory: Callable[[], Any] | None = None) -> None:
+    When `cdp_url` is supplied (e.g. Playwriter's local Chrome relay), primary login/change sessions use
+    a dedicated tab in the user's real Chrome while clean-context verification sessions stay isolated.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_site_factory: Callable[[], Any] | None = None,
+        cdp_url: str | None = None,
+    ) -> None:
         # `local_site_factory` exists only for the self-test and pytest: it serves fake sites from
         # memory and aborts every other request. No CLI flag or environment variable reaches it.
+        if cdp_url is not None and not is_local_cdp_url(cdp_url):
+            raise BrowserLaunchError(f"Refusing non-loopback CDP endpoint: {redact_cdp_url(cdp_url)[:120]}")
         self._local_site_factory = local_site_factory
-        self._pw: Any | None = None
-        self._browser: Any | None = None
-        self._headless: bool | None = None
+        self._cdp_url = cdp_url.strip() if cdp_url else None
+        self._tls = threading.local()
+
+    def _ensure_cdp_browser(self) -> Any:
+        browser = getattr(self._tls, "cdp_browser", None)
+        if browser is not None and browser.is_connected():
+            return browser
+        self._close_cdp_thread()
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise BrowserLaunchError(
+                "Playwright is not installed. Run through `uv run --with playwright ...`."
+            ) from exc
+        assert self._cdp_url is not None
+        try:
+            pw = sync_playwright().start()
+            self._tls.cdp_pw = pw
+            browser = pw.chromium.connect_over_cdp(self._cdp_url)
+            self._tls.cdp_browser = browser
+        except Exception as exc:  # noqa: BLE001
+            self._close_cdp_thread()
+            safe_url = redact_cdp_url(self._cdp_url)
+            msg = re.sub(r"([?&]token=)[^&\s\"']+", r"\1[REDACTED]", str(exc).splitlines()[0], flags=re.I)
+            raise BrowserLaunchError(f"Failed to connect to Chrome CDP ({safe_url}): {msg[:180]}") from None
+        return browser
 
     def _ensure_browser(self, headless: bool) -> Any:
-        if self._browser is not None and self._headless == headless and self._browser.is_connected():
-            return self._browser
-        self.close()
+        browser = getattr(self._tls, "browser", None)
+        cur_headless = getattr(self._tls, "headless", None)
+        if browser is not None and cur_headless == headless and browser.is_connected():
+            return browser
+        self._close_local_thread()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -1050,19 +1470,31 @@ class PlaywrightBrowserFactory:
                 "Chromium once with `uv run --with playwright playwright install chromium`."
             ) from exc
         try:
-            self._pw = sync_playwright().start()
+            pw = sync_playwright().start()
+            self._tls.pw = pw
             if self._local_site_factory is None:
+                args = ["--disable-blink-features=AutomationControlled"]
+                if headless:
+                    # Use Chrome's full new headless mode so invisible runs keep real Chrome's TLS/HTTP2
+                    # fingerprint and never pop OS windows over the user's work.
+                    args.insert(0, "--headless=new")
+                launch_kwargs: dict[str, Any] = {
+                    "headless": headless,
+                    "args": args,
+                    "ignore_default_args": ["--enable-automation"],
+                }
                 try:
-                    self._browser = self._pw.chromium.launch(channel="chrome", headless=headless)
+                    browser = pw.chromium.launch(channel="chrome", **launch_kwargs)
                 except Exception:  # noqa: BLE001 - fall back to bundled Chromium if Chrome is not installed
-                    self._browser = self._pw.chromium.launch(headless=headless)
+                    browser = pw.chromium.launch(**launch_kwargs)
             else:
-                self._browser = self._pw.chromium.launch(headless=headless)
+                browser = pw.chromium.launch(headless=headless)
+            self._tls.browser = browser
         except Exception as exc:  # noqa: BLE001
-            self.close()
+            self._close_local_thread()
             raise BrowserLaunchError(f"Chromium failed to start: {str(exc).splitlines()[0][:200]}") from None
-        self._headless = headless
-        return self._browser
+        self._tls.headless = headless
+        return browser
 
     def open_session(
         self,
@@ -1071,7 +1503,34 @@ class PlaywrightBrowserFactory:
         extra_allowed_domains: tuple[str, ...] = (),
         extra_denied_domains: tuple[str, ...] = (),
         headless: bool = True,
+        clean_context: bool = False,
     ) -> BrowserSession:
+        if self._cdp_url is not None and not clean_context and self._local_site_factory is None:
+            last_exc: Exception | None = None
+            for attempt in (1, 2):
+                cdp_browser = self._ensure_cdp_browser()
+                contexts = list(getattr(cdp_browser, "contexts", ()) or ())
+                if not contexts:
+                    self._close_cdp_thread()
+                    last_exc = BrowserLaunchError("Connected Chrome CDP browser has no active context.")
+                    continue
+                try:
+                    return PlaywrightSession(
+                        browser=cdp_browser,
+                        pinned_domain=pinned_domain,
+                        extra_allowed_domains=extra_allowed_domains,
+                        extra_denied_domains=extra_denied_domains,
+                        local_site_handler=None,
+                        is_headless=False,
+                        shared_context=contexts[0],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    # If the previous site crashed the Playwright CDP driver, reconnect once cleanly.
+                    self._close_cdp_thread()
+                    if attempt == 2:
+                        break
+            raise BrowserLaunchError(f"Chrome CDP tab failed: {str(last_exc).splitlines()[0][:200]}") from None
         browser = self._ensure_browser(headless)
         try:
             return PlaywrightSession(
@@ -1080,14 +1539,15 @@ class PlaywrightBrowserFactory:
                 extra_allowed_domains=extra_allowed_domains,
                 extra_denied_domains=extra_denied_domains,
                 local_site_handler=self._local_site_factory() if self._local_site_factory else None,
+                is_headless=headless,
             )
         except Exception as exc:  # noqa: BLE001
             raise BrowserLaunchError(f"Browser context failed: {str(exc).splitlines()[0][:200]}") from None
 
-    def close(self) -> None:
+    def _close_local_thread(self) -> None:
         for closer in (
-            getattr(self._browser, "close", None),
-            getattr(self._pw, "stop", None),
+            getattr(getattr(self._tls, "browser", None), "close", None),
+            getattr(getattr(self._tls, "pw", None), "stop", None),
         ):
             if closer is None:
                 continue
@@ -1095,6 +1555,25 @@ class PlaywrightBrowserFactory:
                 closer()
             except Exception:  # noqa: BLE001
                 pass
-        self._browser = None
-        self._pw = None
-        self._headless = None
+        self._tls.browser = None
+        self._tls.pw = None
+        self._tls.headless = None
+
+    def _close_cdp_thread(self) -> None:
+        # Only stop the Playwright driver (disconnects WebSocket without closing the user's Chrome).
+        stop = getattr(getattr(self._tls, "cdp_pw", None), "stop", None)
+        if stop is not None:
+            try:
+                stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._tls.cdp_browser = None
+        self._tls.cdp_pw = None
+
+    def close_thread(self) -> None:
+        """Close the calling thread's Chromium process and Playwright driver (must run on the owning thread)."""
+        self._close_local_thread()
+        self._close_cdp_thread()
+
+    def close(self) -> None:
+        self.close_thread()

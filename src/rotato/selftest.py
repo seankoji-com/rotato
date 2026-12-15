@@ -33,6 +33,21 @@ OLD_PASSWORD = "Old-Reused-Passw0rd!42"
 USERNAME = "pat.tester@mailbox.test"
 
 
+class ScriptedCaptchaSolver:
+    """Deterministic stand-in for the local model: returns a fixed answer."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer = answer
+        self.calls: list[str] = []
+
+    def solve(self, image_png: bytes | None, *, hint: str = "", kind: str = "") -> str:
+        self.calls.append(kind or hint)
+        return self.answer
+
+    def health(self) -> tuple[bool, str]:
+        return True, "scripted"
+
+
 class InMemoryVault:
     """In-memory VaultAdapter stand-in with the same write-ahead semantics."""
 
@@ -99,6 +114,15 @@ class InMemoryVault:
         self.items[item_id]["totp_uri"] = otpauth_uri
         self.items[item_id].pop("staged_totp_uri", None)
         self.ops.append(("promote_totp", item_id))
+
+    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
+        urls = list(self.items[item_id].get("urls") or [])
+        if any(u.rstrip("/").lower() == url.rstrip("/").lower() for u in urls):
+            return False
+        urls.append(url)
+        self.items[item_id]["urls"] = urls
+        self.ops.append(("add_website_url", item_id))
+        return True
 
     def archive_item(self, item_id: str, vault_id: str) -> None:
         self.items[item_id]["archived"] = True
@@ -185,6 +209,7 @@ class Scenario:
     extra_sites: tuple[VirtualSite, ...] = ()
     check: Callable[["ScenarioRun"], str | None] | None = None
     stored_password: str = OLD_PASSWORD
+    captcha_solver: Any | None = None
 
 
 @dataclass
@@ -273,6 +298,14 @@ def scenarios() -> list[Scenario]:
             expect_changed=False,
         ),
         Scenario(
+            "captcha-text-llm-solved",
+            _site("captcha-text.test", captcha_text="wxyz"),
+            AccountState.COMPLETED_PASSWORD_ROTATED,
+            "typed-answer CAPTCHA in the login form: the local model fills the answer, then the run rotates",
+            expect_changed=True,
+            captcha_solver=ScriptedCaptchaSolver("wxyz"),
+        ),
+        Scenario(
             "bot-wall",
             _site("walled.test", bot_wall=True),
             AccountState.SKIPPED_CAPTCHA,
@@ -291,10 +324,19 @@ def scenarios() -> list[Scenario]:
         Scenario(
             "login-moved-off-domain",
             _site("moved.test", login_redirect_host="sso.elsewhere.test"),
-            AccountState.SKIPPED_OFF_DOMAIN,
-            "sign-in redirects to a domain this account never had: refuse to follow",
+            AccountState.DOMAIN_UPDATED,
+            "sign-in redirects to another safe HTTPS domain: save the new URL to vault without typing any secret",
             max_logins=0,
             expect_changed=False,
+            # Equality iteration, not ``in``: CodeQL's py/incomplete-url-substring-
+            # sanitization fires on a URL-shaped literal placed directly in an ``in``
+            # comparison even when the container is a list (no type inference). A lambda
+            # cannot bind the literal to a variable, so compare each element with ==.
+            check=lambda run: (
+                None
+                if any(u == "https://sso.elsewhere.test/" for u in (run.item.get("urls") or []))
+                else "redirected HTTPS URL was not appended to vault item"
+            ),
         ),
         Scenario(
             "dead-site",
@@ -415,6 +457,7 @@ def run_scenario(
                 vault=vault,
                 state=store,
                 llm=planner,
+                captcha_solver=scenario.captcha_solver,
                 browser_factory=factory,
                 policy=RunPolicy(headless=headless, account_timeout_s=240, login_result_timeout_s=8),
                 network_check=lambda: True,

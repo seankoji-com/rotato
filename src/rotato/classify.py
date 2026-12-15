@@ -24,6 +24,10 @@ RESET_TEXT_RE = re.compile(
 NEWSLETTER_RE = re.compile(r"\b(subscribe|newsletter|sign\s?-?up|updates|offers|notify me|join)\b", re.I)
 SOCIAL_RE = re.compile(r"\b(google|facebook|apple|microsoft|twitter|github|linkedin|amazon|sso|single sign)\b", re.I)
 LOGINISH_URL_RE = re.compile(r"log-?_?in|sign-?_?in|signin|/auth|/session|/account|/sso|/identity", re.I)
+AUTH_ONLY_URL_RE = re.compile(
+    r"(?:^https?://(?:sign-?in|log-?in|login|signin|auth)\.|/(?:log-?_?in|sign-?_?in|signin|login|auth|sso|oauth)(?:/|$|\?))",
+    re.I,
+)
 EMAIL_OPTION_RE = re.compile(
     r"\b(continue with e-?mail|use e-?mail( instead)?|(log|sign) in with (e-?mail|(a )?password)|"
     r"use (a |your )?password( instead)?|e-?mail and password)\b",
@@ -37,7 +41,8 @@ PASSWORD_OPTION_RE = re.compile(
 )
 PASSWORDLESS_HINT_RE = re.compile(
     r"magic link|sign[- ]?in link|log[- ]?in link|one[- ]?time (?:code|link|passcode)|"
-    r"we(?:'ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?(?:a |an )?(?:code|link|e-?mail)|"
+    r"we(?:'ve| have|['’]ll| will)? (?:just )?(?:sent|send|e-?mailed|e-?mail) (?:you )?(?:a |an )?"
+    r"(?:confirmation |verification )?(?:code|link|e-?mail)|"
     r"check your (?:e-?mail|inbox) (?:for|to)|enter the (?:\d[- ]?digit )?code|"
     r"sign[- ]?in with (?:a )?passkey|use your passkey",
     re.I,
@@ -50,6 +55,17 @@ def is_phone_only(element: PageElement) -> bool:
     desc = element.descriptor
     wants_phone = element.input_type == "tel" or bool(PHONE_FIELD_RE.search(desc))
     return wants_phone and not re.search(r"e-?mail|user", desc)
+
+
+def find_login_terms_checkbox(snapshot: PageSnapshot) -> PageElement | None:
+    """Find an enabled Terms & Conditions / Privacy Policy agreement checkbox on a login step."""
+    for el in snapshot.elements:
+        if el.kind != "checkbox" or el.disabled or el.in_consent:
+            continue
+        desc = el.descriptor
+        if TERMS_CHECKBOX_RE.search(desc) and not re.search(r"\b(marketing|newsletter|promo|remember|keep me)\b", desc):
+            return el
+    return None
 
 
 def find_password_option(snapshot: PageSnapshot) -> PageElement | None:
@@ -68,7 +84,9 @@ def find_password_option(snapshot: PageSnapshot) -> PageElement | None:
 
 CONTINUE_RE = re.compile(r"\b(next|continue|proceed|submit|go|log\s?-?in|sign\s?-?in|login|verify|confirm)\b", re.I)
 NOT_A_SUBMIT_RE = re.compile(
-    r"\b(forgot|reset|show|hide|toggle|visibility|reveal|cancel|close|back|clear|help|remember|eye)\b", re.I
+    r"\b(forgot|reset|show|hide|toggle|visibility|reveal|cancel|close|back|clear|help|remember|eye|"
+    r"otp|passcode|sms|magic link|passkey|appended action|prepended action)\b",
+    re.I,
 )
 
 IDENTIFIER_FIELD_RE = re.compile(
@@ -86,6 +104,23 @@ NOT_OTP_CODE_RE = re.compile(
 )
 
 NEW_PASSWORD_RE = re.compile(r"\bnew\b|new[-_]?pass|pass[-_]?new|password1\b|pass1\b", re.I)
+DECOY_PASSWORD_RE = re.compile(r"(?:^|[\W_])(fake|dummy|honeypot|trap|decoy)(?:[\W_]|$)", re.I)
+TERMS_REQUIRED_RE = re.compile(
+    r"\b(?:must|need to|please)\s+(?:agree|accept|acknowledge|consent)\b.{0,60}\b(?:terms|conditions|privacy|policy)\b",
+    re.I,
+)
+TERMS_CHECKBOX_RE = re.compile(
+    r"\b(?:agree|accept|acknowledge)\b.{0,80}\b(?:terms|conditions|privacy|policy)\b",
+    re.I,
+)
+MISSING_IDENTIFIER_RE = re.compile(
+    r"\b(?:username|user\s*name|e-?mail(?:\s+address)?)\s+(?:is\s+required|required|cannot\s+be\s+(?:empty|blank))\b",
+    re.I,
+)
+CHANGE_CURRENT_PASSWORD_RE = re.compile(
+    r"\b(?:change|update|replace|modify|edit)\s+(?:your\s+|my\s+)?(?:current|existing|old)\s+password\b",
+    re.I,
+)
 CONFIRM_PASSWORD_RE = re.compile(
     r"confirm|repeat|again|re-?type|re-?enter|verif|password2\b|pass2\b|confirmation|password_confirm", re.I
 )
@@ -105,14 +140,59 @@ LOGIN_REJECT_RE = re.compile(
     r"(?:e-?mail|username|user(?:\s*name|\s*id)?|password|passcode|credentials?|"
     r"log[- ]?in|sign[- ]?in|account|details?)|"
     r"(?:e-?mail|username|user|password|credentials?|account|details?).{0,45}"
-    r"(?:is\s+|are\s+|was\s+|were\s+)?(?:incorrect|invalid|wrong|not\s+(?:valid|found|recogni[sz]ed|registered)|"
-    r"unrecogni[sz]ed|isn['’]?t\s+registered|does(?:n['’]?t|\s+not)\s+(?:match|exist)|"
-    r"did(?:n['’]?t|\s+not)\s+match|don['’]?t\s+match|do\s+not\s+match)|"
-    r"(?:no|couldn['’]?t\s+find|could\s+not\s+find|can['’]?t\s+find|cannot\s+find)\s+(?:an?\s+|your\s+)?(?:account|user|matching\s+account)|"
+    r"(?:is\s+|are\s+|was\s+|were\s+)?(?:incc?or+ect|invalid|wrong|"
+    r"not\s+(?:valid|correct|right|found|recogni[sz]ed|registered|entered\s+correctly)|"
+    r"unrecogni[sz]ed|isn['’]?t\s+(?:right|correct|valid|registered)|does(?:n['’]?t|\s+not)\s+(?:match|exist)|"
+    r"did(?:n['’]?t|\s+not)\s+(?:match|work)|don['’]?t\s+match|do\s+not\s+match)|"
+    r"(?:couldn['’]?t\s+find|could\s+not\s+find|can['’]?t\s+find|cannot\s+find)\s+"
+    r"(?:an?\s+|your\s+)?(?:registered\s+|matching\s+)?(?:account|user)|"
+    # A bare "No account? Sign up" link is not a refusal: require the sentence to say none was found.
+    r"\bno\s+(?:registered\s+|matching\s+|such\s+)?(?:account|user)\s+"
+    r"(?:(?:was\s+|is\s+)?found|exists?|with|for|match|associated|registered|linked)|"
+    r"(?:couldn['’]?t|could\s+not|unable\s+to)\s+verify\s+(?:your\s+)?(?:account|credentials?)|"
+    r"(?:please\s+)?enter\s+(?:a\s+)?valid\s+credentials?|"
     r"unable\s+to\s+(?:log|sign)\s*in|"
+    r"(?:was\s+a\s+)?problem\s+with\s+your\s+(?:log|sign)[- ]?in|"
     r"(?:log|sign)[- ]?in\s+failed|login\s+failed|authentication\s+failed|"
-    r"check\s+your\s+(?:e-?mail|username|password|details|credentials)|"
-    r"invalid\s+credentials|incorrect\s+credentials|wrong\s+credentials",
+    # "Check your email for a sign-in link" is a passwordless prompt, so e-mail only counts beside a password.
+    r"check\s+your\s+(?:username|password|details|credentials|e-?mail(?:\s+address)?\s*(?:and|or|/|&))|"
+    r"invalid\s+credentials|incorrect\s+credentials|wrong\s+credentials|"
+    r"メールアドレス.{0,20}パスワード.{0,20}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
+    r"パスワード.{0,16}(?:正しくありません|誤っています|一致しません|間違っています|が?違います)|"
+    r"ログイン.{0,12}(?:できません|失敗)",
+    re.I,
+)
+# The stored password breaks the site's length rule. That is the form refusing to send it, not the site
+# refusing the credentials, so it must never be reported as a rejected (archivable) sign-in.
+PASSWORD_POLICY_RE = re.compile(
+    r"(?:password|passcode)\s+must\s+(?:contain|be|have)\s+(?:max(?:imum)?|at\s+most|no\s+more\s+than)\s+\d+|"
+    r"(?:enter\s+(?:a\s+)?)?password\s+(?:must\s+be\s+)?between\s+\d+\s*(?:[-–—]|to|and)\s*\d+\s*char",
+    re.I,
+)
+# Help links phrased as questions ("Can't find your account?", "Unable to sign in? Get help") are not refusals.
+QUESTION_SENTENCE_RE = re.compile(r"[^.!?。？]*[?？]")
+IDENTIFIER_FORMAT_RE = re.compile(r"\bformat(?:ted)?\b", re.I)
+CREDENTIAL_PAIR_RE = re.compile(r"password|passcode|credentials?", re.I)
+EMAIL_REQUIRED_RE = re.compile(
+    r"e-?mail(?:\s+address)?\s+must\s+contain.{0,50}@|"
+    r"please\s+include\s+an?\s+['\"]?@['\"]?\s+in\s+the\s+e-?mail|"
+    r"please\s+enter\s+a\s+part\s+(?:following|followed\s+by)\s+['\"]?@['\"]?|"
+    r"\b(?:must|please)\s+enter\s+an?\s+(?:valid\s+)?e-?mail(?:\s+address)?\b|"
+    r"\bvalid\s+e-?mail(?:\s+address)?\s+is\s+required\b",
+    re.I,
+)
+SECONDARY_EMAIL_RE = re.compile(
+    r"already\s+linked\s+to\s+an\s+existing\b.{0,80}\bsecondary\s+e-?mail",
+    re.I,
+)
+SIGNUP_REDIRECT_RE = re.compile(
+    r"\b(create\s+(?:your|an|a)\s+(?:free\s+)?account|create\s+a\s+password|start\s+your\s+free\s+trial)\b",
+    re.I,
+)
+EXTRA_IDENTIFIER_REQUIRED_RE = re.compile(
+    r"\b(?:account(?:\s+(?:id|alias|number))?|tenant(?:\s+id)?|company(?:\s+(?:id|code|name))?|"
+    r"organi[sz]ation(?:\s+(?:id|code))?|workspace(?:\s+(?:id|url|name))?|client\s+id)\s+"
+    r"(?:is\s+required|required|must\s+be\s+(?:entered|provided))\b",
     re.I,
 )
 LOCKOUT_RE = re.compile(
@@ -148,14 +228,19 @@ MFA_CHALLENGE_RE = re.compile(
 MFA_SENT_RE = re.compile(
     r"we(.?ve| have)? (just )?(sent|e-?mailed|texted)|check your (e-?mail|inbox|phone)|magic link|"
     r"verify (it.?s|that it.?s) you|verify your identity|confirm (it.?s|that it.?s) you|"
+    r"additional security check|"
     r"(new|unrecogni[sz]ed) (device|browser)|approve (the|this) (sign|log)[- ]?in|use your passkey",
     re.I,
 )
 
 BOT_WALL_RE = re.compile(
-    r"verify (that )?you(.?re| are) (a )?human|are you a robot|i.?m not a robot|press (&|and) hold|"
+    r"verify (that )?you(.?re| are) (a )?human|are you (a )?(robot|human)|"
+    r"(?:i.?m|confirm you(.?re| are)) not a robot|press (&|and) hold|"
     r"unusual (traffic|activity)|checking your browser|just a moment\.\.\.|attention required|"
     r"pardon our interruption|request (was |has been )?blocked|bot detection|"
+    r"this browser or app may not be secure|"
+    r"bad captcha|captcha\s+(?:response|verification|check|validation)?\s*(?:failed|invalid|required|expired)|"
+    r"enter the challenge text|"
     r"enable javascript and cookies to continue|access (to this page has been )?denied",
     re.I,
 )
@@ -173,7 +258,8 @@ NAV_SECURITY_RE = re.compile(
 )
 NAV_ACCOUNT_RE = re.compile(
     r"\b(account details|account settings|my account|your account|account|profile|settings|preferences|"
-    r"personal (details|info|information)|edit profile|my details|my profile|manage account)\b",
+    r"personal (details|info|information|settings)|personal|options|tools|web\s?ui|"
+    r"edit profile|my details|my profile|manage account)\b",
     re.I,
 )
 NAV_AVOID_RE = re.compile(
@@ -247,7 +333,9 @@ def element_kind(raw: dict[str, Any]) -> str:
         return "link"
     if role in {"checkbox", "switch"}:
         return "checkbox"
-    if role in {"tab", "menuitem"} or tag == "summary":
+    if role in {"tab", "menuitem", "menuitemradio", "menuitemcheckbox", "option"} or tag == "summary":
+        return "button"
+    if tag in {"li", "div", "span"}:
         return "button"
     return "other"
 
@@ -434,18 +522,25 @@ def pick_submit(
         if el.kind not in {"submit", "button"}:
             continue
         desc = el.descriptor
-        if avoid.search(desc) or SOCIAL_RE.search(desc):
+        own_text = el.text.strip().lower()
+        avoid_target = own_text if (el.tag in {"button", "input"} and own_text) else desc
+        if avoid.search(avoid_target) or SOCIAL_RE.search(avoid_target):
             continue
         score = 0
         if prefer.search(desc):
             score += 4
         if el.kind == "submit":
+            score += 3
+        elif el.tag in {"button", "input"} or el.role == "button":
             score += 2
-        if desc.strip():
+        cleaned = desc.strip()
+        if cleaned:
             score += 1
+            if len(cleaned) <= 28:
+                score += 2
         if order.get(el.ref, 0) > after_idx:
             score += 1
-        if score < 3:
+        if score < 4:
             continue
         candidate = (score, -order.get(el.ref, 0), el)
         if best is None or candidate[:2] > best[:2]:
@@ -453,17 +548,25 @@ def pick_submit(
     return best[2] if best else None
 
 
-def find_login_form(snapshot: PageSnapshot) -> LoginForm | None:
+def find_login_form(snapshot: PageSnapshot, *, expect_password_step: bool = False) -> LoginForm | None:
     """Find a sign-in form (never a registration form) or an identifier-first sign-in step."""
     order = _index(snapshot)
     for scope in _scopes(snapshot):
-        form = _find_password_login(snapshot, scope, order) or _find_identifier_first(snapshot, scope, order)
+        form = _find_password_login(snapshot, scope, order, expect_password_step=expect_password_step)
+        if form is None and not expect_password_step:
+            form = _find_identifier_first(snapshot, scope, order)
         if form is not None:
             return form
     return None
 
 
-def _find_password_login(snapshot: PageSnapshot, scope: list[PageElement], order: dict[str, int]) -> LoginForm | None:
+def _find_password_login(
+    snapshot: PageSnapshot,
+    scope: list[PageElement],
+    order: dict[str, int],
+    *,
+    expect_password_step: bool = False,
+) -> LoginForm | None:
     passwords = [el for el in scope if el.kind == "password" and not el.disabled]
     if not passwords:
         return None
@@ -479,17 +582,28 @@ def _find_password_login(snapshot: PageSnapshot, scope: list[PageElement], order
     page_is_reset = bool(RESET_TEXT_RE.search(page_context)) and not bool(LOGIN_TEXT_RE.search(page_context))
 
     candidates: list[tuple[int, int, LoginForm]] = []
-    for group in groups.values():
+    for raw_group in groups.values():
+        group = (
+            [el for el in raw_group if not DECOY_PASSWORD_RE.search(el.name)] or raw_group
+            if len(raw_group) > 1
+            else raw_group
+        )
         if len(group) != 1:
             continue  # two password boxes in one form is registration or change-password, never login
         pw = group[0]
-        if pw.autocomplete == "new-password" or NEW_PASSWORD_RE.search(pw.descriptor):
+        if NEW_PASSWORD_RE.search(pw.descriptor):
             continue
         if CONFIRM_PASSWORD_RE.search(pw.descriptor):
             continue
         members = _group_members(scope, pw)
         submit = pick_submit(members, order, after=pw)
         submit_is_login = bool(submit and LOGIN_TEXT_RE.search(submit.descriptor))
+        # Some sign-in forms (Azure AD B2C tenants, for one) set autocomplete="new-password" only to defeat
+        # browser autofill. Treat that hint as sign-up unless both the page and the button say "log in".
+        if pw.autocomplete == "new-password" and not (
+            submit_is_login and bool(LOGIN_TEXT_RE.search(page_context)) and not REGISTER_TEXT_RE.search(page_context)
+        ):
+            continue
         if submit and REGISTER_TEXT_RE.search(submit.descriptor) and not submit_is_login:
             continue
         if submit and RESET_TEXT_RE.search(submit.descriptor) and not submit_is_login:
@@ -501,15 +615,30 @@ def _find_password_login(snapshot: PageSnapshot, scope: list[PageElement], order
         ident = next((el for el in reversed(before) if el.kind == "username" and not el.disabled), None)
         if ident is None:
             ident = next((el for el in reversed(before) if el.kind == "text" and not el.disabled), None)
+        if ident is None and pw.form != -1:
+            # Fallback when a site places the username input outside the password's <form> wrapper in the same frame.
+            pw_idx = order.get(pw.ref, 0)
+            frame = _frame_of(pw)
+            prior_scope = [
+                el
+                for el in scope
+                if order.get(el.ref, 0) < pw_idx and _frame_of(el) == frame and el.in_dialog == pw.in_dialog
+            ]
+            ident = next((el for el in reversed(prior_scope) if el.kind == "username" and not el.disabled), None)
 
         explicit_form_login = pw.autocomplete == "current-password" or submit_is_login
         # Refuse registration or password-reset pages unless the form itself explicitly declares login.
         if (url_is_register or page_is_register or url_is_reset or page_is_reset) and not explicit_form_login:
             continue
         # Positive sign-in intent: a bare email+password+Continue form with no login signal could be sign-up.
+        # On step 2 of an identifier-first login (expect_password_step=True), sign-in intent is already established.
         ident_login = bool(ident and LOGIN_TEXT_RE.search(ident.descriptor))
-        page_login = bool(LOGIN_TEXT_RE.search(page_context)) and not bool(REGISTER_TEXT_RE.search(page_context))
-        if not (explicit_form_login or ident_login or page_login or url_is_login):
+        page_login = bool(LOGIN_TEXT_RE.search(page_context)) and not url_is_register and not url_is_reset
+        dialog_head = snapshot.dialog_text[:120] if pw.in_dialog else ""
+        dialog_login = bool(dialog_head and LOGIN_TEXT_RE.search(dialog_head))
+        if not (
+            expect_password_step or explicit_form_login or ident_login or page_login or dialog_login or url_is_login
+        ):
             continue
 
         score = 0
@@ -532,18 +661,36 @@ def _find_identifier_first(snapshot: PageSnapshot, scope: list[PageElement], ord
     if any(el.kind == "password" for el in scope):
         return None
     context = " ".join([snapshot.title, *snapshot.headings])
+    url_is_register = bool(REGISTER_URL_RE.search(snapshot.url))
+    url_is_reset = bool(RESET_URL_RE.search(snapshot.url))
+    page_is_register = bool(REGISTER_TEXT_RE.search(context)) and not bool(LOGIN_TEXT_RE.search(context))
+    page_is_reset = bool(RESET_TEXT_RE.search(context)) and not bool(LOGIN_TEXT_RE.search(context))
     for el in scope:
         if el.kind != "username" or el.disabled:
             continue
         members = _group_members(scope, el)
         submit = pick_submit(members, order, after=el)
+        submit_is_login = bool(submit and LOGIN_TEXT_RE.search(submit.descriptor))
+        if submit and REGISTER_TEXT_RE.search(submit.descriptor) and not submit_is_login:
+            continue
+        if submit and RESET_TEXT_RE.search(submit.descriptor) and not submit_is_login:
+            continue
+        dialog_head = snapshot.dialog_text[:120] if el.in_dialog else ""
+        dialog_is_register = bool(
+            dialog_head and REGISTER_TEXT_RE.search(dialog_head) and not LOGIN_TEXT_RE.search(dialog_head)
+        )
+        if (
+            url_is_register or page_is_register or dialog_is_register or url_is_reset or page_is_reset
+        ) and not submit_is_login:
+            continue
         blob = " ".join([el.descriptor, submit.descriptor if submit else ""])
         if NEWSLETTER_RE.search(blob) and not LOGIN_TEXT_RE.search(blob):
             continue
         signin_context = (
-            (el.in_dialog and bool(LOGIN_TEXT_RE.search(context + " " + blob)))
-            or bool(LOGINISH_URL_RE.search(snapshot.url))
+            (el.in_dialog and bool(LOGIN_TEXT_RE.search(context + " " + dialog_head + " " + blob)))
+            or (bool(LOGINISH_URL_RE.search(snapshot.url)) and not url_is_register and not url_is_reset)
             or bool(LOGIN_TEXT_RE.search(context))
+            or submit_is_login
         )
         if not signin_context:
             continue
@@ -553,22 +700,75 @@ def _find_identifier_first(snapshot: PageSnapshot, scope: list[PageElement], ord
     return None
 
 
-def find_change_form(snapshot: PageSnapshot) -> ChangeForm | None:
+SETTINGS_SAVE_RE = re.compile(r"\b(save|update|apply|change password|set password)\b", re.I)
+REAUTH_PROMPT_RE = re.compile(
+    r"\b(confirm your password|verify (your )?(identity|password)|re-?enter your (current )?password|"
+    r"enter your current password|unlock)\b",
+    re.I,
+)
+ACCOUNT_SETTINGS_CONTEXT_RE = re.compile(
+    r"\b(account|profile|security|web\s?ui|authentication|login|user\s+settings|change\s+password)\b", re.I
+)
+UNRELATED_PASSWORD_RE = re.compile(
+    r"\b(smtp|mail|e-?mail|imap|pop3|wi-?fi|wlan|ssid|wireless|proxy|socks|vpn|ftp|sftp|ssh|smb|nfs|"
+    r"database|db|sql|mysql|postgres|redis|ldap|kerberos|keystore|cert(?:ificate)?|pfx|p12|"
+    r"encrypt(?:ion)?|backup|archive|zip|pdf|master|vault|wallet|router|modem|hotspot|"
+    r"camera|rtsp|ddns|torrent|tracker|rpc|api|webhook|token|secret)\b",
+    re.I,
+)
+
+
+def find_change_form(snapshot: PageSnapshot, *, authenticated: bool = False) -> ChangeForm | None:
     """Find a change-password form and map its fields, or None when the mapping is not certain."""
     order = _index(snapshot)
+    page_context = " ".join([snapshot.title, *snapshot.headings, snapshot.dialog_text])
+    looks_like_public_auth = bool(REGISTER_URL_RE.search(snapshot.url) or RESET_URL_RE.search(snapshot.url)) or (
+        bool(REGISTER_TEXT_RE.search(page_context)) and not bool(NAV_STRONG_RE.search(page_context))
+    )
     for scope in _scopes(snapshot):
         passwords = [el for el in scope if el.kind == "password" and not el.disabled]
         groups: dict[tuple[str, int, bool], list[PageElement]] = {}
         for pw in passwords:
             groups.setdefault((_frame_of(pw), pw.form, pw.in_dialog if pw.form == -1 else False), []).append(pw)
-        for group in groups.values():
-            mapped = _map_change_fields(sorted(group, key=lambda el: order.get(el.ref, 0)))
+        for raw_group in groups.values():
+            group = (
+                [el for el in raw_group if not DECOY_PASSWORD_RE.search(el.name)] or raw_group
+                if len(raw_group) > 1
+                else raw_group
+            )
+            ordered_group = sorted(group, key=lambda el: order.get(el.ref, 0))
+            mapped = _map_change_fields(ordered_group)
+            if mapped is None and authenticated and not looks_like_public_auth and len(ordered_group) == 1:
+                # Authenticated settings/options dialog with a single bare "Password" box + "Save"/"Update" submit
+                # (common in admin panels and self-hosted web UIs). Never accept login/re-auth prompts or
+                # unrelated service passwords (SMTP, Wi-Fi, proxy, database, etc.).
+                lone = ordered_group[0]
+                if password_role(lone) is None and not UNRELATED_PASSWORD_RE.search(lone.descriptor):
+                    members = _group_members(scope, lone)
+                    submit = pick_submit(
+                        members,
+                        order,
+                        after=lone,
+                        prefer=CHANGE_SUBMIT_RE,
+                        avoid=CHANGE_SUBMIT_AVOID_RE,
+                    )
+                    context_blob = " ".join([snapshot.url, page_context, *snapshot.text_lines[:40]])
+                    if (
+                        submit is not None
+                        and SETTINGS_SAVE_RE.search(submit.descriptor)
+                        and not LOGIN_TEXT_RE.search(submit.descriptor)
+                        and ACCOUNT_SETTINGS_CONTEXT_RE.search(context_blob)
+                        and not REAUTH_PROMPT_RE.search(context_blob)
+                    ):
+                        return ChangeForm(new=lone, current=None, confirm=None, submit=submit)
             if mapped is None:
                 continue
             current, new, confirm = mapped
             if current is None and not snapshot.has_logout:
-                # Without a current-password box or an authenticated session, this could be a public reset/signup form.
-                continue
+                # Without a current-password box or a visible logout link, only accept when the caller has
+                # already authenticated and the page is not a public registration or forgot-password flow.
+                if not authenticated or looks_like_public_auth:
+                    continue
             members = _group_members(scope, new)
             submit = pick_submit(
                 members,
@@ -577,12 +777,27 @@ def find_change_form(snapshot: PageSnapshot) -> ChangeForm | None:
                 prefer=CHANGE_SUBMIT_RE,
                 avoid=CHANGE_SUBMIT_AVOID_RE,
             )
+            if submit is None:
+                # Settings dialogs often place the Save/Update button in a modal footer outside <form>.
+                frame = _frame_of(new)
+                dialog_members = [el for el in scope if _frame_of(el) == frame and el.in_dialog == new.in_dialog]
+                candidate = pick_submit(
+                    dialog_members,
+                    order,
+                    after=confirm or new,
+                    prefer=SETTINGS_SAVE_RE,
+                    avoid=CHANGE_SUBMIT_AVOID_RE,
+                )
+                if candidate is not None and SETTINGS_SAVE_RE.search(candidate.descriptor):
+                    submit = candidate
             return ChangeForm(new=new, current=current, confirm=confirm, submit=submit)
     return None
 
 
 def password_role(el: PageElement) -> str | None:
     desc = el.descriptor
+    if CHANGE_CURRENT_PASSWORD_RE.search(desc):
+        return "new"
     if el.autocomplete == "current-password" or CURRENT_PASSWORD_RE.search(desc):
         return "current"
     if CONFIRM_PASSWORD_RE.search(desc):
@@ -597,9 +812,36 @@ _password_role = password_role
 
 _CHANGE_TEMPLATES: dict[int, tuple[tuple[str, ...], ...]] = {
     1: (("new",),),
-    2: (("current", "new"), ("new", "confirm")),
-    3: (("current", "new", "confirm"),),
+    2: (("current", "new"), ("new", "confirm"), ("new", "current")),
+    3: (("current", "new", "confirm"), ("new", "confirm", "current")),
 }
+
+PASSWORD_MAX_LEN_RE = re.compile(
+    r"(?:\b(?:between\s+\d+\s+(?:and|to)\s+|(?:\d{1,2})\s*(?:[-–—]|to)\s*)"
+    r"(\d{1,3})\s*char(?:acter)?s?\b|"
+    r"\b(?:max(?:imum)?(?:\s+of|\s+length(?:\s+is|\s+of)?)?|up\s+to|at\s+most|no\s+more\s+than)\s*"
+    r"(\d{1,3})\s*char(?:acter)?s?\b)",
+    re.I,
+)
+
+
+def extract_password_max_length(snapshot: PageSnapshot) -> int:
+    """Return an explicit maximum password length stated in visible page policy text, or 0 if none."""
+    lines = [*snapshot.alerts, *snapshot.headings, *snapshot.text_lines[:120]]
+    limits: list[int] = []
+    for line in lines:
+        if not line or len(line) > 260:
+            continue
+        if not re.search(r"pass(?:word|phrase|code)", line, re.I):
+            continue
+        for match in PASSWORD_MAX_LEN_RE.finditer(line):
+            raw = match.group(1) or match.group(2)
+            if not raw:
+                continue
+            val = int(raw)
+            if 8 <= val <= 128:
+                limits.append(val)
+    return min(limits) if limits else 0
 
 
 def _map_change_fields(
@@ -717,19 +959,58 @@ def new_lines(before: Iterable[str], after: Iterable[str]) -> list[str]:
     return [line for line in after if line not in seen]
 
 
-def find_login_rejection(lines: Iterable[str], notices: Iterable[str]) -> str | None:
-    """Return 'lockout' or 'bad_credentials' when the site says the sign-in was refused."""
+def detect_signup_redirect(
+    snapshot: PageSnapshot,
+    fresh_lines: Iterable[str],
+    fresh_notices: Iterable[str],
+) -> bool:
+    """True when a login/identifier submit bounced onto a sign-up / create-account flow (account does not exist)."""
+    if snapshot.has_logout:
+        return False
+    if find_login_form(snapshot) is not None:
+        return False
+    if REGISTER_URL_RE.search(snapshot.url):
+        return True
+    candidates = [snapshot.title, *snapshot.headings, *fresh_notices, *fresh_lines]
+    hits = [line for line in candidates if line and len(line) <= 220 and SIGNUP_REDIRECT_RE.search(line)]
+    if not hits:
+        return False
+    return not any(
+        line and len(line) <= 120 and LOGIN_TEXT_RE.search(line) for line in (snapshot.title, *snapshot.headings)
+    )
+
+
+def _login_rejection(lines: Iterable[str], notices: Iterable[str]) -> tuple[str | None, str]:
     verdict: str | None = None
+    evidence = ""
     for line in [*notices, *lines]:
         if not line or len(line) > 260:
             continue
         if LOCKOUT_RE.search(line):
-            return "lockout"
+            return "lockout", line
         if NON_AUTH_ERROR_RE.search(line) and not AUTH_SUBJECT_RE.search(line):
             continue
-        if LOGIN_REJECT_RE.search(line):
-            verdict = "bad_credentials"
-    return verdict
+        statement = QUESTION_SENTENCE_RE.sub(" ", line)
+        if IDENTIFIER_FORMAT_RE.search(statement) and not CREDENTIAL_PAIR_RE.search(statement):
+            continue
+        if LOGIN_REJECT_RE.search(statement) and verdict is None:
+            verdict, evidence = "bad_credentials", line
+    return verdict, evidence
+
+
+def find_login_rejection(lines: Iterable[str], notices: Iterable[str]) -> str | None:
+    """Return 'lockout' or 'bad_credentials' when the site says the sign-in was refused."""
+    return _login_rejection(lines, notices)[0]
+
+
+def login_rejection_evidence(lines: Iterable[str], notices: Iterable[str]) -> str:
+    """The exact line that made find_login_rejection decide, so the verdict can be audited later."""
+    return _login_rejection(lines, notices)[1]
+
+
+def find_password_policy_notice(lines: Iterable[str], notices: Iterable[str]) -> bool:
+    """True when the page complains that the typed password breaks its length rule."""
+    return any(line and len(line) <= 260 and PASSWORD_POLICY_RE.search(line) for line in (*notices, *lines))
 
 
 def find_change_result(lines: Iterable[str], notices: Iterable[str]) -> str | None:
@@ -746,3 +1027,64 @@ def mfa_offer_signals(snapshot: PageSnapshot) -> tuple[bool, bool]:
     """(totp_offered, passkey_offered) judged from visible account-settings text."""
     blob = "\n".join([*snapshot.headings, *snapshot.text_lines[:200], *(el.descriptor for el in snapshot.elements)])
     return bool(TOTP_OFFER_RE.search(blob)), bool(PASSKEY_OFFER_RE.search(blob))
+
+
+# A typed CAPTCHA answer field: labeled or named like a challenge. OTP-style
+# one-time-code fields are excluded so this never grabs the MFA input.
+CAPTCHA_INPUT_RE = re.compile(
+    r"captcha|challenge|verification code below|type the (?:characters|letters|word|code)|"
+    r"are you (?:a )?(?:human|robot)|spoken word|what do you see|enter the code shown|confirm you are human",
+    re.IGNORECASE,
+)
+_OTP_AUTOCOMPLETE_RE = re.compile(r"one-time-code|sms-otp", re.IGNORECASE)
+
+
+def find_captcha_input(snapshot: PageSnapshot) -> PageElement | None:
+    """Return the visible text input a typed CAPTCHA answer belongs in, if any.
+
+    Only text-ish inputs qualify; password fields and one-time-code (OTP)
+    fields are skipped. This is used by the local-model CAPTCHA handoff to
+    decide whether a challenge can be answered at all: checkbox-only
+    CAPTCHAs (reCAPTCHA "I'm not a robot", Turnstile) have no input and
+    return None.
+    """
+    for el in snapshot.elements:
+        # "otp" kind is allowed: "enter the code shown" CAPTCHAs classify as
+        # otp via BARE_CODE_RE. The strong CAPTCHA_INPUT_RE match below and
+        # the one-time-code autocomplete check keep real MFA fields out.
+        if el.kind and el.kind not in {"text", "input", "otp"}:
+            continue
+        # fill_text() drives Playwright's locator.fill(), which only accepts a real
+        # form field. A label, div, span or button that merely matches the challenge
+        # wording is not a valid answer target, so require an input or textarea tag.
+        if el.tag not in {"input", "textarea"}:
+            continue
+        if el.input_type in {"password", "checkbox", "radio", "submit", "button", "hidden"}:
+            continue
+        if el.input_type and el.input_type not in {"text", "tel", "number", "search", "email", ""}:
+            continue
+        if _OTP_AUTOCOMPLETE_RE.search(el.autocomplete):
+            continue
+        if el.disabled or el.obscured:
+            continue
+        if not CAPTCHA_INPUT_RE.search(el.descriptor):
+            continue
+        return el
+    return None
+
+
+_CHALLENGE_HINT_RE = re.compile(
+    r"type the (?:characters|letters|word|code)[^\n]{0,80}|"
+    r"enter the (?:characters|letters|word|code|text)[^\n]{0,80}|"
+    r"spoken word[^\n]{0,80}|what do you see[^\n]{0,80}",
+    re.IGNORECASE,
+)
+
+
+def captcha_challenge_hint(snapshot: PageSnapshot) -> str:
+    """Short challenge text near a CAPTCHA, for the solver's text-only path."""
+    for line in snapshot.text_lines[:200]:
+        match = _CHALLENGE_HINT_RE.search(line)
+        if match:
+            return match.group(0).strip()[:120]
+    return ""

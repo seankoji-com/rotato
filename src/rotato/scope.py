@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -106,6 +107,101 @@ MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
 CC_SECOND_LEVEL_LABELS: frozenset[str] = frozenset(
     {"com", "co", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "asn", "id", "mil", "gob", "nom"}
 )
+# Multi-tenant social / generic IdP domains that must never be auto-saved onto an unrelated site's vault item.
+SHARED_IDENTITY_DOMAINS: frozenset[str] = frozenset(
+    {
+        "google.com",
+        "apple.com",
+        "microsoft.com",
+        "microsoftonline.com",
+        "microsoftonline.us",
+        "windows.net",
+        "ciamlogin.com",
+        "live.com",
+        "facebook.com",
+        "meta.com",
+        "twitter.com",
+        "x.com",
+        "github.com",
+        "linkedin.com",
+        "amazon.com",
+        "amazoncognito.com",
+        "awsapps.com",
+        "paypal.com",
+        "yahoo.com",
+        "salesforce.com",
+        "force.com",
+        "auth0.com",
+        "okta.com",
+        "oktapreview.com",
+        "onelogin.com",
+        "b2clogin.com",
+        "duosecurity.com",
+        "pingidentity.com",
+        "cloudflareaccess.com",
+        "jumpcloud.com",
+        "clerk.accounts.dev",
+        "clerk.dev",
+        "stytch.com",
+        "descope.com",
+        "workos.com",
+        "firebaseapp.com",
+        "web.app",
+        "shopify.com",
+        "wordpress.com",
+        "wix.com",
+        "squarespace.com",
+        "login.gov",
+    }
+)
+# Domain-parking marketplaces and registrars that expired domains commonly redirect to.
+DOMAIN_PARKING_DOMAINS: frozenset[str] = frozenset(
+    {
+        "hugedomains.com",
+        "sedo.com",
+        "sedoparking.com",
+        "dan.com",
+        "leasetoown.com",
+        "afternic.com",
+        "bodis.com",
+        "parkingcrew.net",
+        "above.com",
+        "uniregistry.com",
+        "godaddy.com",
+        "namecheap.com",
+        "epik.com",
+        "atom.com",
+        "squadhelp.com",
+        "sav.com",
+        "dynadot.com",
+        "porkbun.com",
+        "namesilo.com",
+        "domainmarket.com",
+        "buydomains.com",
+        "register.com",
+        "networksolutions.com",
+        "squarespacedomains.com",
+        "domains.google",
+    }
+)
+
+
+def is_safe_redirect_domain_update(
+    url: str,
+    *,
+    extra_denied_domains: Iterable[str] = (),
+) -> ScopeDecision:
+    """Return allowed=True only when a pre-login HTTPS redirect points to a safe brand/companion domain."""
+    decision = evaluate_url_scope(url, extra_denied_domains=extra_denied_domains, require_https=True)
+    if not decision.allowed:
+        return decision
+    dom = decision.registrable_domain
+    host = decision.host
+    if dom in SHARED_IDENTITY_DOMAINS or any(host == s or host.endswith(f".{s}") for s in SHARED_IDENTITY_DOMAINS):
+        return ScopeDecision(False, f"shared_identity_provider:{dom}", host, dom)
+    if dom in DOMAIN_PARKING_DOMAINS or any(host == s or host.endswith(f".{s}") for s in DOMAIN_PARKING_DOMAINS):
+        return ScopeDecision(False, f"domain_parking_or_registrar:{dom}", host, dom)
+    return decision
 
 
 @dataclass(frozen=True)

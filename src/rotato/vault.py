@@ -141,6 +141,10 @@ class VaultAdapter(Protocol):
         """Promote a proven TOTP setup URI to a native OTP field and remove the staged copy last."""
         ...
 
+    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
+        """Append a redirected HTTPS website URL to an item without removing existing URLs."""
+        ...
+
     def archive_item(self, item_id: str, vault_id: str) -> None:
         """Reversibly archive an unambiguously non-functional login item (never permanently delete)."""
         ...

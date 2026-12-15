@@ -54,6 +54,9 @@ class RotatoConfig:
     llm_trusted_hosts: tuple[str, ...] = ()
     llm_allow_remote: bool = False
     llm_allow_paid_models: bool = False
+    # Optional dedicated endpoint/model for the CAPTCHA handoff; defaults to the [llm] planner settings.
+    llm_captcha_base_url: str | None = None
+    llm_captcha_model: str | None = None
     planner_cmd: tuple[str, ...] = ()
     planner_preset: str | None = None
     nav_model: str | None = None
@@ -143,6 +146,13 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
 
     nav_model = os.environ.get("ROTATO_NAV_MODEL", "").strip() or str(llm.get("nav_model") or "").strip() or None
 
+    captcha_base_url = (
+        os.environ.get("ROTATO_CAPTCHA_URL", "").strip() or str(llm.get("captcha_base_url") or "").strip() or None
+    )
+    captcha_model = (
+        os.environ.get("ROTATO_CAPTCHA_MODEL", "").strip() or str(llm.get("captcha_model") or "").strip() or None
+    )
+
     enable_totp = bool(general.get("enable_totp", True))
     if "ROTATO_ENABLE_TOTP" in os.environ:
         enable_totp = _parse_bool(os.environ["ROTATO_ENABLE_TOTP"])
@@ -166,6 +176,8 @@ def load_config(path: str | Path | None = None) -> RotatoConfig:
         planner_cmd=planner_cmd,
         planner_preset=planner_preset,
         nav_model=nav_model,
+        llm_captcha_base_url=captcha_base_url,
+        llm_captcha_model=captcha_model,
         enable_totp=enable_totp,
         password_length=password_length,
     )

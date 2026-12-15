@@ -13,8 +13,10 @@ Invariants this file exists to keep, whatever a website or a model does:
 from __future__ import annotations
 
 import os
+import queue
 import socket
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
@@ -45,7 +47,7 @@ from rotato.models import (
     SecretHandle,
 )
 from rotato.redaction import SecretBox, SecretLeakError
-from rotato.scope import evaluate_url_scope
+from rotato.scope import evaluate_url_scope, is_safe_redirect_domain_update
 from rotato.state import StateStore, parse_state
 from rotato.totp import TotpConfig, parse_otpauth_uri
 from rotato.vault import MIN_PASSWORD_LENGTH, VaultAdapter, VaultError, generate_strong_password
@@ -221,6 +223,7 @@ class UpliftHarness:
         browser_factory: BrowserFactory,
         llm: Any | None = None,
         nav_llm: Any | None = None,
+        captcha_solver: Any | None = None,
         policy: RunPolicy | None = None,
         flows_factory: Callable[..., Any] | None = None,
         network_check: Callable[[], bool] | None = None,
@@ -229,6 +232,7 @@ class UpliftHarness:
         self.state = state
         self.llm = llm
         self.nav_llm = nav_llm
+        self.captcha_solver = captcha_solver
         self.browser_factory = browser_factory
         self.policy = policy or RunPolicy()
         self.flows_factory = flows_factory or SiteFlows
@@ -287,22 +291,115 @@ class UpliftHarness:
             if problems:
                 halt_reason = "preflight:" + "; ".join(problems)
             else:
+                effective_workers = (
+                    max(1, int(self.policy.workers))
+                    if (
+                        self.policy.headless
+                        and not self.policy.pause_on_captcha
+                        and not self.policy.dry_run
+                        and not self.policy.cdp_url
+                    )
+                    else 1
+                )
+                work_items: list[tuple[int, AccountTarget]] = []
                 for idx, target in enumerate(deduped, 1):
-                    if limit is not None and len(results) >= limit:
+                    if limit is not None and len(work_items) >= limit:
                         break
                     if resume:
-                        needed, why = self.state.needs_processing(target.item_id, self.policy)
+                        needed, why = self.state.needs_processing(
+                            target.item_id, self.policy, current_domain=target.registrable_domain
+                        )
                         if not needed:
                             already_done += 1
                             progress(idx, f"[{idx}/{total}] {target.registrable_domain} ({why})")
                             continue
-                    progress(idx - 1, f"[{idx}/{total}] {target.registrable_domain}: working...")
-                    result = self.process_account(run_id, target)
-                    results.append(result)
-                    progress(idx, f"[{idx}/{total}] {target.registrable_domain} -> {result.state.value}")
-                    halt_reason = self._breaker_check(result, breaker)
-                    if halt_reason:
-                        break
+                    work_items.append((idx, target))
+
+                if effective_workers <= 1 or len(work_items) <= 1:
+                    for idx, target in work_items:
+                        progress(idx - 1, f"[{idx}/{total}] {target.registrable_domain}: working...")
+                        result = self.process_account(run_id, target)
+                        results.append(result)
+                        progress(idx, f"[{idx}/{total}] {target.registrable_domain} -> {result.state.value}")
+                        halt_reason = self._breaker_check(result, breaker)
+                        if halt_reason:
+                            break
+                else:
+                    # Release the main thread's preflight browser before worker threads spin up their own.
+                    close_thread = getattr(self.browser_factory, "close_thread", None)
+                    if callable(close_thread):
+                        close_thread()
+                    work_q: queue.Queue[tuple[int, AccountTarget]] = queue.Queue()
+                    for item in work_items:
+                        work_q.put(item)
+                    stop_event = threading.Event()
+                    state_lock = threading.Lock()
+                    completed_count = already_done
+
+                    def _worker() -> None:
+                        nonlocal halt_reason, completed_count
+                        try:
+                            while not stop_event.is_set():
+                                try:
+                                    idx, target = work_q.get_nowait()
+                                except queue.Empty:
+                                    return
+                                if stop_event.is_set():
+                                    return
+                                with state_lock:
+                                    done_before = completed_count
+                                progress(
+                                    done_before,
+                                    f"[{idx}/{total}] {target.registrable_domain}: working...",
+                                )
+                                result = self.process_account(run_id, target)
+                                need_preflight = False
+                                maybe_halt: str | None = None
+                                with state_lock:
+                                    results.append(result)
+                                    completed_count += 1
+                                    done_now = completed_count
+                                    if halt_reason is None:
+                                        maybe_halt, need_preflight = self._breaker_check_locked(result, breaker)
+                                        if maybe_halt and not need_preflight:
+                                            halt_reason = maybe_halt
+                                            stop_event.set()
+                                if need_preflight and not stop_event.is_set():
+                                    problems = self.preflight()
+                                    final_halt = ("dependency_down:" + "; ".join(problems)) if problems else maybe_halt
+                                    if final_halt:
+                                        with state_lock:
+                                            if halt_reason is None:
+                                                halt_reason = final_halt
+                                                stop_event.set()
+                                progress(
+                                    done_now, f"[{idx}/{total}] {target.registrable_domain} -> {result.state.value}"
+                                )
+                        except BaseException as exc:  # noqa: BLE001 - never silently drop a crashed worker
+                            with state_lock:
+                                if halt_reason is None:
+                                    halt_reason = f"worker_error:{type(exc).__name__}"
+                                    stop_event.set()
+                        finally:
+                            ct = getattr(self.browser_factory, "close_thread", None)
+                            if callable(ct):
+                                ct()
+
+                    n_workers = min(effective_workers, len(work_items))
+                    threads = [
+                        threading.Thread(target=_worker, name=f"rotato-w{i + 1}", daemon=True) for i in range(n_workers)
+                    ]
+                    for t in threads:
+                        t.start()
+                    try:
+                        for t in threads:
+                            t.join()
+                    except BaseException:
+                        # Stop and drain worker threads before finally closes StateStore/VaultAdapter.
+                        stop_event.set()
+                        for t in threads:
+                            t.join(timeout=10.0)
+                        raise
         finally:
             self.state.finish_run(run_id, halt_reason=halt_reason)
             closer = getattr(self.browser_factory, "close", None)
@@ -317,37 +414,45 @@ class UpliftHarness:
             already_done=already_done,
         )
 
-    def _breaker_check(self, result: AccountResult, breaker: _Breaker) -> str | None:
-        """Decide whether the batch must stop. Ordinary per-site failures never stop it."""
+    def _breaker_check_locked(self, result: AccountResult, breaker: _Breaker) -> tuple[str | None, bool]:
+        """Update breaker counters fast under state_lock; return (halt_reason, needs_preflight)."""
         if result.failure_class is FailureClass.SAFETY:
             if result.state is not AccountState.NEEDS_HUMAN_RECOVERY:
-                return f"secret_leak_guard:{result.item_id}"
+                return f"secret_leak_guard:{result.item_id}", False
             if self.policy.halt_on_needs_human_recovery:
-                return f"safety:{result.item_id}:{result.reason}"
+                return f"safety:{result.item_id}:{result.reason}", False
+        need_preflight = False
         if result.failure_class is FailureClass.SYSTEMIC:
             breaker.systemic += 1
-            problems = self.preflight()
-            if problems:
-                return "dependency_down:" + "; ".join(problems)
+            need_preflight = True
             if breaker.systemic >= self.policy.max_consecutive_failures:
-                return f"systemic_failures:{breaker.systemic} in a row, last: {result.reason}"
+                return f"systemic_failures:{breaker.systemic} in a row, last: {result.reason}", True
         else:
             breaker.systemic = 0
         if result.state is AccountState.STAGED_UNVERIFIED:
             breaker.unverified += 1
             if breaker.unverified >= self.policy.max_unverified_per_run:
-                return f"unverified_changes:{breaker.unverified} this run"
+                return f"unverified_changes:{breaker.unverified} this run", False
         if result.state is AccountState.SKIPPED_LOCKED_OUT:
             breaker.lockouts += 1
             if breaker.lockouts >= self.policy.max_lockouts_per_run:
-                return f"lockout:{result.item_id}:{result.reason}"
+                return f"lockout:{result.item_id}:{result.reason}", False
         if result.state is AccountState.SKIPPED_LOGIN_REJECTED:
             breaker.rejected += 1
             if breaker.rejected >= self.policy.max_consecutive_rejections:
-                return f"consecutive_login_rejections:{breaker.rejected}"
+                return f"consecutive_login_rejections:{breaker.rejected}", False
         elif result.signed_in:
             breaker.rejected = 0
-        return None
+        return None, need_preflight
+
+    def _breaker_check(self, result: AccountResult, breaker: _Breaker) -> str | None:
+        """Decide whether the batch must stop. Ordinary per-site failures never stop it."""
+        halt, need_preflight = self._breaker_check_locked(result, breaker)
+        if need_preflight:
+            problems = self.preflight()
+            if problems:
+                return "dependency_down:" + "; ".join(problems)
+        return halt
 
     def probe(
         self,
@@ -382,6 +487,7 @@ class UpliftHarness:
                                 record=lambda *args, **kwargs: None,
                                 planner=None,
                                 nav_planner=self.nav_llm or self.llm,
+                                captcha_solver=self.captcha_solver,
                                 deadline=time.monotonic() + min(self.policy.account_timeout_s, 150),
                             )
                             located = flows.locate_login()
@@ -454,7 +560,7 @@ class UpliftHarness:
                 failure = FailureClass.SAFETY
             elif ctx.systemic:
                 failure = FailureClass.SYSTEMIC
-            elif state.category in {"completed", "skipped"}:
+            elif state.category in {"completed", "updated", "skipped"}:
                 failure = FailureClass.NONE
             else:
                 failure = FailureClass.SITE
@@ -490,7 +596,13 @@ class UpliftHarness:
         )
         return AccountResult(ctx.target.item_id, state, ctx.box.scrub_text(reason)[:300], failure, ctx.signed_in)
 
-    def _open_session(self, target: AccountTarget, *, headless: bool | None = None) -> BrowserSession:
+    def _open_session(
+        self,
+        target: AccountTarget,
+        *,
+        headless: bool | None = None,
+        clean_context: bool = False,
+    ) -> BrowserSession:
         # A login item can legitimately span domains (a shop and its account portal). Only domains the
         # user already saved on that same vault item (or explicitly allowlisted) are added, and global denylist applies.
         allowed: list[str] = []
@@ -502,12 +614,21 @@ class UpliftHarness:
             decision = evaluate_url_scope(f"https://{extra.strip().lstrip('.')}/", self.policy.extra_denied_domains)
             if decision.allowed and decision.host not in {target.registrable_domain, *allowed}:
                 allowed.append(decision.host)
-        return self.browser_factory.open_session(
-            pinned_domain=target.registrable_domain,
-            extra_allowed_domains=tuple(allowed),
-            extra_denied_domains=self.policy.extra_denied_domains,
-            headless=self.policy.headless if headless is None else headless,
-        )
+        kwargs: dict[str, Any] = {
+            "pinned_domain": target.registrable_domain,
+            "extra_allowed_domains": tuple(allowed),
+            "extra_denied_domains": self.policy.extra_denied_domains,
+            "headless": self.policy.headless if headless is None else headless,
+        }
+        if clean_context:
+            import inspect
+
+            sig = inspect.signature(self.browser_factory.open_session)
+            if "clean_context" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["clean_context"] = True
+        return self.browser_factory.open_session(**kwargs)
 
     def _flows(self, ctx: _Account, session: BrowserSession, deadline: float | None = None) -> Any:
         return self.flows_factory(
@@ -518,6 +639,7 @@ class UpliftHarness:
             record=ctx.record,
             planner=self.llm,
             nav_planner=self.nav_llm or self.llm,
+            captcha_solver=self.captcha_solver,
             deadline=deadline or ctx.deadline,
             submission_budget=ctx.budget,
         )
@@ -651,13 +773,25 @@ class UpliftHarness:
         try:
             flows = self._flows(ctx, session)
             login = flows.login(SecretHandle.CURRENT_PASSWORD)
-            if (
+            want_headed_captcha = (
+                self.policy.headless
+                and self.policy.pause_on_captcha
+                and login.outcome is LoginOutcome.CAPTCHA
+                and _display_available()
+            )
+            want_headed_fallback = (
                 self.policy.headless
                 and self.policy.headed_fallback_on_bot_wall
                 and _is_headless_bot_wall(login)
                 and _display_available()
-            ):
-                ctx.record(Phase.LOGIN.value, "headed_fallback", "retry", login.reason)
+            )
+            if want_headed_captcha or want_headed_fallback:
+                ctx.record(
+                    Phase.LOGIN.value,
+                    "headed_captcha_assist" if want_headed_captcha else "headed_fallback",
+                    "retry",
+                    login.reason,
+                )
                 ctx.use_headed = True
                 session.close()
                 session = None
@@ -666,6 +800,29 @@ class UpliftHarness:
                 login = flows.login(SecretHandle.CURRENT_PASSWORD)
             ctx.record(Phase.LOGIN.value, "login_result", login.outcome.value, login.reason)
             if not login.accepted:
+                if (
+                    login.outcome is LoginOutcome.OFF_DOMAIN
+                    and not login.submitted
+                    and login.redirect_url
+                    and hasattr(self.vault, "add_website_url")
+                ):
+                    redir = is_safe_redirect_domain_update(
+                        login.redirect_url, extra_denied_domains=self.policy.extra_denied_domains
+                    )
+                    if redir.allowed and redir.host and redir.registrable_domain:
+                        new_origin = f"https://{redir.host}/"
+                        try:
+                            self.vault.add_website_url(target.item_id, target.vault_id, new_origin)
+                            ctx.record(
+                                Phase.LOGIN.value,
+                                "domain_updated",
+                                "ok",
+                                f"{target.registrable_domain}->{redir.registrable_domain}",
+                            )
+                            detail = f"domain_updated:{target.registrable_domain}->{redir.registrable_domain}"
+                            return self._finish(ctx, AccountState.DOMAIN_UPDATED, f"{detail} ({new_origin})")
+                        except Exception as exc:  # noqa: BLE001 - fall back to SKIPPED_OFF_DOMAIN if vault write fails
+                            ctx.record(Phase.LOGIN.value, "domain_updated", "error", str(exc)[:160])
                 if login.outcome is LoginOutcome.UNREACHABLE and not self.network_check():
                     raise NetworkDown("this machine cannot reach the internet")
                 return self._finish(ctx, LOGIN_FAILURE_STATES[login.outcome], f"login:{login.reason}")
@@ -930,7 +1087,7 @@ class UpliftHarness:
             return ctx.probe_control[probe_url]
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None, clean_context=True)
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 45))
             # If the unauthenticated session sees an authenticated page, the probe URL is NOT proof of login.
             anon_accessible = bool(flows.probe_authenticated(probe_url))
@@ -956,22 +1113,35 @@ class UpliftHarness:
             return Verdict(False, False, "password_not_available")
         session: BrowserSession | None = None
         try:
-            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None)
+            session = self._open_session(ctx.target, headless=False if ctx.use_headed else None, clean_context=True)
             # Proof must not be starved by a slow main session.
             flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
             result: LoginResult = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
-            if (
+            want_verify_captcha = (
+                self.policy.headless
+                and not ctx.use_headed
+                and self.policy.pause_on_captcha
+                and result.outcome is LoginOutcome.CAPTCHA
+                and _display_available()
+            )
+            want_verify_fallback = (
                 self.policy.headless
                 and not ctx.use_headed
                 and self.policy.headed_fallback_on_bot_wall
                 and _is_headless_bot_wall(result)
                 and _display_available()
-            ):
-                ctx.record(Phase.VERIFY_LOGIN.value, "headed_fallback", "retry", result.reason)
+            )
+            if want_verify_captcha or want_verify_fallback:
+                ctx.record(
+                    Phase.VERIFY_LOGIN.value,
+                    "headed_captcha_assist" if want_verify_captcha else "headed_fallback",
+                    "retry",
+                    result.reason,
+                )
                 ctx.use_headed = True
                 session.close()
                 session = None
-                session = self._open_session(ctx.target, headless=False)
+                session = self._open_session(ctx.target, headless=False, clean_context=True)
                 flows = self._flows(ctx, session, deadline=max(ctx.deadline, time.monotonic() + 150))
                 result = flows.login(handle, totp=totp, phase=Phase.VERIFY_LOGIN)
             ctx.record(Phase.VERIFY_LOGIN.value, f"verify_{handle.value.lower()}", result.outcome.value, result.reason)
