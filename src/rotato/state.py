@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -89,7 +90,8 @@ class StateStore:
             pass
         self.db_path = self.state_dir / "state.sqlite3"
         self.audit_path = self.state_dir / "audit.jsonl"
-        self._conn = sqlite3.connect(self.db_path, timeout=30)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
@@ -100,7 +102,8 @@ class StateStore:
             pass
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -158,122 +161,128 @@ class StateStore:
 
     def start_run(self, policy: RunPolicy) -> str:
         run_id = uuid.uuid4().hex[:12]
-        self._conn.execute(
-            "INSERT INTO runs (run_id, started_at, dry_run, policy_json) VALUES (?, ?, ?, ?)",
-            (
-                run_id,
-                _utc_now(),
-                int(policy.dry_run),
-                json.dumps(
-                    {
-                        "engine_version": ENGINE_VERSION,
-                        "max_steps_per_phase": policy.max_steps_per_phase,
-                        "account_timeout_s": policy.account_timeout_s,
-                        "max_consecutive_failures": policy.max_consecutive_failures,
-                        "max_unverified_per_run": policy.max_unverified_per_run,
-                        "max_attempts_per_account": policy.max_attempts_per_account,
-                        "halt_on_needs_human_recovery": policy.halt_on_needs_human_recovery,
-                        "enable_totp_enrollment": policy.enable_totp_enrollment,
-                        "archive_non_functional": policy.archive_non_functional,
-                        "password_length": policy.password_length,
-                        "dry_run": policy.dry_run,
-                    },
-                    sort_keys=True,
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO runs (run_id, started_at, dry_run, policy_json) VALUES (?, ?, ?, ?)",
+                (
+                    run_id,
+                    _utc_now(),
+                    int(policy.dry_run),
+                    json.dumps(
+                        {
+                            "engine_version": ENGINE_VERSION,
+                            "max_steps_per_phase": policy.max_steps_per_phase,
+                            "account_timeout_s": policy.account_timeout_s,
+                            "max_consecutive_failures": policy.max_consecutive_failures,
+                            "max_unverified_per_run": policy.max_unverified_per_run,
+                            "max_attempts_per_account": policy.max_attempts_per_account,
+                            "halt_on_needs_human_recovery": policy.halt_on_needs_human_recovery,
+                            "enable_totp_enrollment": policy.enable_totp_enrollment,
+                            "archive_non_functional": policy.archive_non_functional,
+                            "password_length": policy.password_length,
+                            "dry_run": policy.dry_run,
+                        },
+                        sort_keys=True,
+                    ),
                 ),
-            ),
-        )
-        self._conn.commit()
+            )
+            self._conn.commit()
         return run_id
 
     def finish_run(self, run_id: str, halt_reason: str | None = None) -> None:
-        self._conn.execute(
-            "UPDATE runs SET finished_at = ?, halt_reason = ? WHERE run_id = ?",
-            (_utc_now(), halt_reason, run_id),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE runs SET finished_at = ?, halt_reason = ? WHERE run_id = ?",
+                (_utc_now(), halt_reason, run_id),
+            )
+            self._conn.commit()
 
     def seed_targets(self, targets: tuple[AccountTarget, ...] | list[AccountTarget]) -> int:
         inserted = 0
         now = _utc_now()
-        for t in targets:
-            cur = self._conn.execute(
-                """
-                INSERT OR IGNORE INTO accounts (
-                    item_id, vault_id, vault_name, title, primary_url,
-                    primary_host, registrable_domain, state, engine_version, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    t.item_id,
-                    t.vault_id,
-                    t.vault_name,
-                    t.title,
-                    t.primary_url,
-                    t.primary_host,
-                    t.registrable_domain,
-                    AccountState.PENDING.value,
-                    ENGINE_VERSION,
-                    now,
-                ),
-            )
-            inserted += cur.rowcount
-        self._conn.commit()
+        with self._lock:
+            for t in targets:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO accounts (
+                        item_id, vault_id, vault_name, title, primary_url,
+                        primary_host, registrable_domain, state, engine_version, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        t.item_id,
+                        t.vault_id,
+                        t.vault_name,
+                        t.title,
+                        t.primary_url,
+                        t.primary_host,
+                        t.registrable_domain,
+                        AccountState.PENDING.value,
+                        ENGINE_VERSION,
+                        now,
+                    ),
+                )
+                inserted += cur.rowcount
+            self._conn.commit()
         return inserted
 
     def get_account_row(self, item_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute("SELECT * FROM accounts WHERE item_id = ?", (item_id,)).fetchone()
-        return dict(row) if row is not None else None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM accounts WHERE item_id = ?", (item_id,)).fetchone()
+            return dict(row) if row is not None else None
 
     def scrub_account_metadata(self, item_id: str, secret_box: SecretBox) -> None:
         """Scrub account title/URL in SQLite once live credentials are known (e.g. email in item title)."""
-        row = self.get_account_row(item_id)
-        if row is None:
-            return
-        safe_title = secret_box.scrub_text(str(row.get("title") or ""))
-        safe_url = secret_box.scrub_text(str(row.get("primary_url") or "").split("?", 1)[0])
-        if safe_title != row.get("title") or safe_url != row.get("primary_url"):
-            self._conn.execute(
-                "UPDATE accounts SET title = ?, primary_url = ? WHERE item_id = ?",
-                (safe_title, safe_url, item_id),
-            )
-            self._conn.commit()
+        with self._lock:
+            row = self.get_account_row(item_id)
+            if row is None:
+                return
+            safe_title = secret_box.scrub_text(str(row.get("title") or ""))
+            safe_url = secret_box.scrub_text(str(row.get("primary_url") or "").split("?", 1)[0])
+            if safe_title != row.get("title") or safe_url != row.get("primary_url"):
+                self._conn.execute(
+                    "UPDATE accounts SET title = ?, primary_url = ? WHERE item_id = ?",
+                    (safe_title, safe_url, item_id),
+                )
+                self._conn.commit()
 
     def needs_processing(self, item_id: str, policy: RunPolicy) -> tuple[bool, str]:
         """Should this run touch the account? Returns (yes/no, why)."""
-        row = self.get_account_row(item_id)
-        if row is None:
-            return True, "new"
-        state = parse_state(row["state"])
-        if state.category == "completed":
-            if int(row.get("totp_pending") or 0):
+        with self._lock:
+            row = self.get_account_row(item_id)
+            if row is None:
+                return True, "new"
+            state = parse_state(row["state"])
+            if state.category == "completed":
+                if int(row.get("totp_pending") or 0):
+                    recovery_cap = max(policy.max_attempts_per_account, 2)
+                    if int(row.get("recovery_attempts") or 0) >= recovery_cap:
+                        return False, f"{state.value}: totp reconciliation limit reached"
+                    return True, "reconcile_totp"
+                return False, f"already {state.value}"
+            if state in _ENGINE_INDEPENDENT:
+                return False, f"already {state.value}"
+            if state is AccountState.NEEDS_HUMAN_RECOVERY:
+                return False, "waiting for operator: NEEDS_HUMAN_RECOVERY"
+            if int(row.get("engine_version") or 1) < ENGINE_VERSION:
+                self._conn.execute(
+                    "UPDATE accounts SET attempt_count = 0, recovery_attempts = 0, engine_version = ?, state = ? "
+                    "WHERE item_id = ?",
+                    (ENGINE_VERSION, AccountState.PENDING.value, item_id),
+                )
+                self._conn.commit()
+                return True, "retry_with_new_engine"
+            if state.is_terminal:
+                return False, f"already {state.value}"
+            if state in _RECOVERY_STATES:
                 recovery_cap = max(policy.max_attempts_per_account, 2)
                 if int(row.get("recovery_attempts") or 0) >= recovery_cap:
-                    return False, f"{state.value}: totp reconciliation limit reached"
-                return True, "reconcile_totp"
-            return False, f"already {state.value}"
-        if state in _ENGINE_INDEPENDENT:
-            return False, f"already {state.value}"
-        if state is AccountState.NEEDS_HUMAN_RECOVERY:
-            return False, "waiting for operator: NEEDS_HUMAN_RECOVERY"
-        if int(row.get("engine_version") or 1) < ENGINE_VERSION:
-            self._conn.execute(
-                "UPDATE accounts SET attempt_count = 0, recovery_attempts = 0, engine_version = ?, state = ? "
-                "WHERE item_id = ?",
-                (ENGINE_VERSION, AccountState.PENDING.value, item_id),
-            )
-            self._conn.commit()
-            return True, "retry_with_new_engine"
-        if state.is_terminal:
-            return False, f"already {state.value}"
-        if state in _RECOVERY_STATES:
-            recovery_cap = max(policy.max_attempts_per_account, 2)
-            if int(row.get("recovery_attempts") or 0) >= recovery_cap:
-                return False, f"{state.value}: reconciliation limit reached"
-            return True, "reconcile"
-        if state in {AccountState.IN_PROGRESS, AccountState.FAILED_TRANSIENT}:
-            if int(row["attempt_count"]) >= policy.max_attempts_per_account:
-                return False, f"{state.value}: attempt limit reached"
-        return True, "pending"
+                    return False, f"{state.value}: reconciliation limit reached"
+                return True, "reconcile"
+            if state in {AccountState.IN_PROGRESS, AccountState.FAILED_TRANSIENT}:
+                if int(row["attempt_count"]) >= policy.max_attempts_per_account:
+                    return False, f"{state.value}: attempt limit reached"
+            return True, "pending"
 
     def update_account(
         self,
@@ -329,12 +338,14 @@ class StateStore:
             updates.append("recovery_attempts = recovery_attempts + 1")
 
         params.append(item_id)
-        self._conn.execute(f"UPDATE accounts SET {', '.join(updates)} WHERE item_id = ?", params)
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(f"UPDATE accounts SET {', '.join(updates)} WHERE item_id = ?", params)
+            self._conn.commit()
 
     def set_probe_outcome(self, item_id: str, outcome: str) -> None:
-        self._conn.execute("UPDATE accounts SET probe_outcome = ? WHERE item_id = ?", (outcome[:200], item_id))
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute("UPDATE accounts SET probe_outcome = ? WHERE item_id = ?", (outcome[:200], item_id))
+            self._conn.commit()
 
     def record_step(
         self,
@@ -352,40 +363,42 @@ class StateStore:
         if secret_box:
             secret_box.assert_no_secrets(safe_detail)
         ts = _utc_now()
-        self._conn.execute(
-            """
-            INSERT INTO step_events (run_id, item_id, ts, phase, action, target_ref, outcome, detail)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (run_id, item_id, ts, phase, action, target_ref, outcome, safe_detail[:500]),
-        )
-        self._conn.commit()
-        self.append_audit(
-            {
-                "ts": ts,
-                "run_id": run_id,
-                "item_id": item_id,
-                "phase": phase,
-                "action": action,
-                "target_ref": target_ref,
-                "outcome": outcome,
-                "detail": safe_detail[:500],
-            },
-            secret_box=secret_box,
-        )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO step_events (run_id, item_id, ts, phase, action, target_ref, outcome, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, item_id, ts, phase, action, target_ref, outcome, safe_detail[:500]),
+            )
+            self._conn.commit()
+            self.append_audit(
+                {
+                    "ts": ts,
+                    "run_id": run_id,
+                    "item_id": item_id,
+                    "phase": phase,
+                    "action": action,
+                    "target_ref": target_ref,
+                    "outcome": outcome,
+                    "detail": safe_detail[:500],
+                },
+                secret_box=secret_box,
+            )
 
     def append_audit(self, event: dict[str, Any], *, secret_box: SecretBox | None = None) -> None:
         safe_event = secret_box.scrub_obj(event) if secret_box else event
         line = json.dumps(safe_event, sort_keys=True, ensure_ascii=False)
         if secret_box:
             secret_box.assert_no_secrets(line)
-        with self.audit_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            fh.flush()
-        try:
-            os.chmod(self.audit_path, 0o600)
-        except OSError:
-            pass
+        with self._lock:
+            with self.audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+            try:
+                os.chmod(self.audit_path, 0o600)
+            except OSError:
+                pass
 
     def status_summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
@@ -448,11 +461,12 @@ class StateStore:
         }
 
     def mark_archived(self, item_id: str) -> None:
-        self._conn.execute(
-            "UPDATE accounts SET archived_in_vault = 1, updated_at = ? WHERE item_id = ?",
-            (_utc_now(), item_id),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE accounts SET archived_in_vault = 1, updated_at = ? WHERE item_id = ?",
+                (_utc_now(), item_id),
+            )
+            self._conn.commit()
 
     def archivable_non_functional(self) -> list[dict[str, Any]]:
         """Unarchived items already proven non-functional (explicit login rejection or dead DNS)."""

@@ -8,6 +8,7 @@ password more than once.
 from __future__ import annotations
 
 import re
+import sys
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,9 +24,13 @@ from rotato.browser import (
     SiteUnreachable,
 )
 from rotato.classify import (
+    AUTH_ONLY_URL_RE,
     EMAIL_OPTION_RE,
+    EXTRA_IDENTIFIER_REQUIRED_RE,
     LOGIN_TEXT_RE,
+    MISSING_IDENTIFIER_RE,
     PASSWORDLESS_HINT_RE,
+    TERMS_REQUIRED_RE,
     ChangeForm,
     LoginForm,
     consent_dismiss_candidate,
@@ -34,6 +39,7 @@ from rotato.classify import (
     find_change_result,
     find_login_form,
     find_login_rejection,
+    find_login_terms_checkbox,
     find_password_option,
     is_phone_only,
     login_entry_candidates,
@@ -42,7 +48,7 @@ from rotato.classify import (
     new_lines,
     pick_submit,
 )
-from rotato.models import AccountTarget, PageElement, PageSnapshot, Phase, RunPolicy, SecretHandle
+from rotato.models import AccountTarget, PageElement, PageSnapshot, Phase, RunPolicy, SecretHandle, mask_codes
 from rotato.redaction import SecretBox
 from rotato.scope import evaluate_url_scope
 from rotato.totp import TotpConfig, generate_totp, normalize_base32_secret, parse_otpauth_uri
@@ -63,13 +69,18 @@ SECURITY_PATHS = (
     "/account/password",
     "/settings/security",
     "/settings/password",
+    "/settings/personal",
     "/settings/account",
+    "/settings/profile",
     "/account/change-password",
+    "/account/edit",
     "/password/change",
+    "/users/edit",
     "/my-account/edit-account/",
     "/account/settings",
     "/account/profile",
     "/profile/security",
+    "/profile/password",
     "/user/settings",
     "/settings",
     "/account",
@@ -125,6 +136,7 @@ class LoginResult:
     reason: str = ""
     submitted: bool = False
     totp_used: bool = False
+    redirect_url: str = ""
 
     @property
     def accepted(self) -> bool:
@@ -205,7 +217,11 @@ class SiteFlows:
         try:
             status = self.session.goto(url)
         except NavigationBlocked as exc:
-            return LoginResult(LoginOutcome.OFF_DOMAIN, self.box.scrub_text(str(exc))[:160])
+            return LoginResult(
+                LoginOutcome.OFF_DOMAIN,
+                self.box.scrub_text(str(exc))[:160],
+                redirect_url=exc.url,
+            )
         except SiteUnreachable as exc:
             detail = str(exc)[:80]
             if "ERR_HTTP2_PROTOCOL_ERROR" in detail:
@@ -218,7 +234,11 @@ class SiteFlows:
     def _gate(self, snapshot: PageSnapshot) -> LoginResult | None:
         """Conditions no amount of clicking should try to get past."""
         if snapshot.blocked_navigation:
-            return LoginResult(LoginOutcome.OFF_DOMAIN, f"redirected_off_domain:{snapshot.blocked_navigation}")
+            return LoginResult(
+                LoginOutcome.OFF_DOMAIN,
+                f"redirected_off_domain:{snapshot.blocked_navigation}",
+                redirect_url=snapshot.blocked_navigation_url or "",
+            )
         if snapshot.detected_error_page:
             return LoginResult(LoginOutcome.UNREACHABLE, f"browser_error_page:{snapshot.detected_error_page}")
         if snapshot.detected_captcha:
@@ -233,10 +253,94 @@ class SiteFlows:
             return LoginResult(LoginOutcome.UNREACHABLE, f"http_{snapshot.http_status}")
         return None
 
+    def _can_pause_for_captcha(self) -> bool:
+        return bool(self.policy.pause_on_captcha) and not bool(getattr(self.session, "is_headless", True))
+
+    def _wait_for_human_captcha_solve(
+        self,
+        phase: Phase,
+        snapshot: PageSnapshot,
+        *,
+        reason: str,
+        after_submit: bool = False,
+    ) -> PageSnapshot | None:
+        """Passively pause for the user to solve a CAPTCHA directly in the visible browser window.
+
+        Never clicks, types into, or touches any CAPTCHA widget. Returns the refreshed snapshot once
+        the challenge clears, or None if the wait times out.
+        """
+        if not self._can_pause_for_captcha():
+            return None
+        wait_s = max(5.0, float(self.policy.captcha_wait_s or 120.0))
+        bring = getattr(self.session, "bring_to_front", None)
+        if callable(bring):
+            bring()
+        bell = "\a" if sys.stderr.isatty() else ""
+        print(
+            f"{bell}    [ACTION NEEDED] {self.target.registrable_domain}: Solve the CAPTCHA in Chrome "
+            f"({reason}; waiting up to {int(wait_s)}s)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.record(phase.value, "captcha_pause", "waiting", reason)
+        started = time.monotonic()
+        end = started + wait_s
+        before_url = snapshot.url
+        try:
+            while time.monotonic() < end:
+                self.session.wait(1500)
+                try:
+                    snap = self.session.snapshot(self.box)
+                except Exception:  # noqa: BLE001
+                    continue
+                if snap.blocked_navigation or snap.detected_error_page:
+                    return snap
+                still_blocked_http = (
+                    snap.http_status in {403, 429} and len(snap.elements) <= 5 and find_login_form(snap) is None
+                )
+                still_invisible = bool(
+                    after_submit
+                    and snap.http_status in {400, 403}
+                    and snap.invisible_captcha
+                    and snap.url == before_url
+                )
+                if snap.detected_captcha is None and not still_blocked_http and not still_invisible:
+                    elapsed = time.monotonic() - started
+                    print(
+                        f"    [RESUMING] {self.target.registrable_domain}: CAPTCHA cleared after {int(elapsed)}s.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self.record(phase.value, "captcha_pause", "cleared", f"waited={int(elapsed)}s")
+                    return snap
+            elapsed = time.monotonic() - started
+            print(
+                f"    [TIMEOUT] {self.target.registrable_domain}: CAPTCHA not cleared within {int(wait_s)}s; skipping.",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.record(phase.value, "captcha_pause", "timeout", f"waited={int(elapsed)}s")
+            return None
+        finally:
+            if self.deadline is not None:
+                self.deadline += time.monotonic() - started
+
+    def _check_gate(self, phase: Phase, snapshot: PageSnapshot) -> tuple[PageSnapshot, LoginResult | None]:
+        gated = self._gate(snapshot)
+        if gated is not None and gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
+            cleared = self._wait_for_human_captcha_solve(phase, snapshot, reason=gated.reason)
+            if cleared is not None:
+                return cleared, self._gate(cleared)
+        return snapshot, gated
+
     def _agent_gate(self, snapshot: PageSnapshot) -> AgentOutcome | None:
         gated = self._gate(snapshot)
         if gated is None:
             return None
+        if gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
+            cleared = self._wait_for_human_captcha_solve(Phase.LOGIN, snapshot, reason=gated.reason)
+            if cleared is not None and self._gate(cleared) is None:
+                return None
         code = "CAPTCHA" if gated.outcome is LoginOutcome.CAPTCHA else gated.outcome.value
         return AgentOutcome(False, "gate", gated.reason, skip_code=code)
 
@@ -372,8 +476,14 @@ class SiteFlows:
                         walls_waited += 1  # "Just a moment..." interstitials often clear by themselves
                         self.session.wait(3000)
                         continue
-                    note(gated)
-                    break
+                    if gated.outcome is LoginOutcome.CAPTCHA and self._can_pause_for_captcha():
+                        cleared = self._wait_for_human_captcha_solve(phase, snapshot, reason=gated.reason)
+                        if cleared is not None:
+                            snapshot = cleared
+                            gated = self._gate(snapshot)
+                    if gated is not None:
+                        note(gated)
+                        break
                 form = find_login_form(snapshot)
                 if form is not None and self._wants_phone_we_lack(form):
                     # "Enter your phone number": look for the email/password alternative before giving up.
@@ -408,42 +518,50 @@ class SiteFlows:
 
         if loaded_any:
             origin = self._loaded_origin
+            seen_probe_urls: dict[str, int] = {}
             for path in LOGIN_PATHS:
                 nav = self._goto(origin + path)
                 if isinstance(nav, LoginResult) or nav >= 400:
                     continue
-                snapshot = self._look()
+                snapshot = self._look(2000)
                 if self._gate(snapshot) is not None:
                     continue
                 form = find_login_form(snapshot)
                 if form is not None:
                     self.record(phase.value, "login_form", "found", f"known_path:{path}")
                     return snapshot, form
+                norm_u = snapshot.url.split("#", 1)[0].rstrip("/")
+                seen_probe_urls[norm_u] = seen_probe_urls.get(norm_u, 0) + 1
+                if seen_probe_urls[norm_u] >= 3:
+                    # Catch-all SPA redirect back to the same page; remaining LOGIN_PATHS will do the same.
+                    break
 
             if self.nav_planner is not None and not isinstance(self._goto(loaded_any), LoginResult):
-                outcome = self.agent.run(
-                    planner=self.nav_planner,
-                    phase=Phase.LOGIN,
-                    goal=(
-                        "Reach this site's sign-in form (an email/username box or a password box). "
-                        "Only navigate; the harness types the credentials itself."
-                    ),
-                    done_check=lambda s: find_login_form(s) is not None,
-                    gate=self._agent_gate,
-                    max_steps=8,
-                )
-                if outcome.ok:
-                    snapshot = self._look(2500)
-                    form = find_login_form(snapshot)
-                    if form is not None:
-                        self.record(phase.value, "login_form", "found", "model_navigation")
-                        return snapshot, form
-                elif outcome.skip_code == "CAPTCHA":
-                    note(LoginResult(LoginOutcome.CAPTCHA, outcome.reason[:120]))
-                elif outcome.skip_code == "UNSUPPORTED_AUTH":
-                    note(LoginResult(LoginOutcome.UNSUPPORTED, outcome.reason[:120]))
-                elif outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
-                    note(LoginResult(LoginOutcome.OFF_DOMAIN, outcome.reason[:120]))
+                base_snap = self._look(2000)
+                if len(base_snap.elements) > 3:
+                    outcome = self.agent.run(
+                        planner=self.nav_planner,
+                        phase=Phase.LOGIN,
+                        goal=(
+                            "Reach this site's sign-in form (an email/username box or a password box). "
+                            "Only navigate; the harness types the credentials itself."
+                        ),
+                        done_check=lambda s: find_login_form(s) is not None,
+                        gate=self._agent_gate,
+                        max_steps=4,
+                    )
+                    if outcome.ok:
+                        snapshot = self._look(2000)
+                        form = find_login_form(snapshot)
+                        if form is not None:
+                            self.record(phase.value, "login_form", "found", "model_navigation")
+                            return snapshot, form
+                    elif outcome.skip_code == "CAPTCHA":
+                        note(LoginResult(LoginOutcome.CAPTCHA, outcome.reason[:120]))
+                    elif outcome.skip_code == "UNSUPPORTED_AUTH":
+                        note(LoginResult(LoginOutcome.UNSUPPORTED, outcome.reason[:120]))
+                    elif outcome.skip_code == LoginOutcome.OFF_DOMAIN.value:
+                        note(LoginResult(LoginOutcome.OFF_DOMAIN, outcome.reason[:120]))
         return worst or LoginResult(LoginOutcome.NOT_FOUND, "no_sign_in_form_found")
 
     def login(
@@ -473,7 +591,8 @@ class SiteFlows:
             if self._fill(phase, form.identifier, handle) is None:
                 return LoginResult(LoginOutcome.UNKNOWN, "username_field_refused_input")
 
-        if form.identifier_first:
+        was_identifier_first = form.identifier_first
+        if was_identifier_first:
             assert form.identifier is not None
             id_submit = form.submit
             if id_submit is None:
@@ -488,10 +607,10 @@ class SiteFlows:
 
         # Re-read the page: the password box may have only just appeared, and a challenge may be waiting.
         snapshot = self._look(2500)
-        gated = self._gate(snapshot)
+        snapshot, gated = self._check_gate(phase, snapshot)
         if gated is not None:
             return gated
-        form = find_login_form(snapshot)
+        form = find_login_form(snapshot, expect_password_step=was_identifier_first)
         if form is None or form.password is None:
             return LoginResult(LoginOutcome.UNKNOWN, "password_field_not_available")
         if not self.budget.consume("login"):
@@ -510,7 +629,7 @@ class SiteFlows:
         # Never look up the old ref across snapshots (refs renumber when dynamic widgets like "Show password" mount).
         self.session.wait(250)
         after_fill = self.session.snapshot(self.box)
-        refreshed = find_login_form(after_fill)
+        refreshed = find_login_form(after_fill, expect_password_step=was_identifier_first)
         auto_submitted = (
             after_fill.url.split("#")[0] != before_url.split("#")[0]
             or refreshed is None
@@ -524,24 +643,55 @@ class SiteFlows:
             submit_btn = refreshed.submit if refreshed.submit is not None else form.submit
             pw_field = refreshed.password
             self._submit(phase, submit_btn, pw_field, "submit_login", before_url=before_url)
-        return self._await_login_result(phase, before_url, before_lines, before_notices, before_has_logout, totp)
+        return self._await_login_result(
+            phase,
+            before_url,
+            before_lines,
+            before_notices,
+            before_has_logout,
+            totp,
+            expect_password_step=was_identifier_first,
+        )
 
     def _await_password_step(
         self, phase: Phase, before_lines: tuple[str, ...], before_notices: tuple[str, ...]
     ) -> None | LoginResult:
-        deadline = time.monotonic() + 10
+        started = time.monotonic()
+        deadline = started + 7
+        busy_cap = started + max(7.0, self.policy.busy_wait_cap_s)
         password_toggle_tried = False
+        terms_checkbox_tried = False
         while True:
-            snapshot = self._look(2500)
-            gated = self._gate(snapshot)
+            snapshot = self._look(1800)
+            snapshot, gated = self._check_gate(phase, snapshot)
             if gated is not None:
                 return gated
-            form = find_login_form(snapshot)
+            form = find_login_form(snapshot, expect_password_step=True)
             if form is not None and form.password is not None:
                 return None
-            rejection = find_login_rejection(
-                new_lines(before_lines, snapshot.text_lines), new_lines(before_notices, snapshot.alerts)
-            )
+            if snapshot.page_busy:
+                deadline = max(deadline, min(time.monotonic() + 2.0, busy_cap))
+            fresh_lines = new_lines(before_lines, snapshot.text_lines)
+            fresh_notices = new_lines(before_notices, snapshot.alerts)
+            if not terms_checkbox_tried and any(
+                TERMS_REQUIRED_RE.search(line) for line in (*fresh_notices, *fresh_lines) if line and len(line) <= 220
+            ):
+                checkbox = find_login_terms_checkbox(snapshot)
+                if checkbox is not None:
+                    terms_checkbox_tried = True
+                    if self._click(phase, checkbox, "accept_login_terms"):
+                        refreshed_id = find_login_form(self._look(1000))
+                        if refreshed_id is not None and refreshed_id.identifier is not None:
+                            self._submit(
+                                phase,
+                                refreshed_id.submit,
+                                refreshed_id.identifier,
+                                "submit_identifier_after_terms",
+                                before_url=snapshot.url,
+                            )
+                            deadline = max(deadline, time.monotonic() + 7)
+                            continue
+            rejection = find_login_rejection(fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "identifier_step:lockout")
             if rejection:
@@ -556,13 +706,35 @@ class SiteFlows:
             if snapshot.detected_mfa_challenge:
                 return LoginResult(LoginOutcome.MFA, f"passwordless_or_code_login:{snapshot.detected_mfa_challenge}")
             if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
+                cleared = self._wait_for_human_captcha_solve(
+                    phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
+                )
+                if cleared is not None:
+                    deadline = max(deadline, time.monotonic() + 10)
+                    continue
                 return LoginResult(LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.invisible_captcha}")
             fresh_blob = "\n".join(new_lines(before_lines, snapshot.text_lines))
             if PASSWORDLESS_HINT_RE.search(fresh_blob):
                 return LoginResult(LoginOutcome.MFA, "passwordless_or_email_link_login")
             if time.monotonic() > deadline:
+                if snapshot.invisible_captcha:
+                    cleared = self._wait_for_human_captcha_solve(
+                        phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
+                    )
+                    if cleared is not None:
+                        deadline = max(deadline, time.monotonic() + 7)
+                        continue
+                    return LoginResult(LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.invisible_captcha}")
+                diag_bits = [
+                    f"status={snapshot.http_status}",
+                    f"inv={snapshot.invisible_captcha or ''}",
+                    "notices=" + " | ".join(new_lines(before_notices, snapshot.alerts)[:3]),
+                    "lines=" + " | ".join(new_lines(before_lines, snapshot.text_lines)[:4]),
+                ]
+                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:220]
+                self.record(phase.value, "login_diag", "info", diag)
                 return LoginResult(LoginOutcome.UNKNOWN, "no_password_step_after_identifier")
-            self.session.wait(600)
+            self.session.wait(350)
 
     def _await_login_result(
         self,
@@ -572,13 +744,20 @@ class SiteFlows:
         before_notices: tuple[str, ...],
         before_has_logout: bool,
         totp: TotpConfig | None,
+        *,
+        expect_password_step: bool = False,
     ) -> LoginResult:
-        deadline = time.monotonic() + self.policy.login_result_timeout_s
+        started = time.monotonic()
+        deadline = started + self.policy.login_result_timeout_s
+        busy_cap = started + max(self.policy.login_result_timeout_s, self.policy.busy_wait_cap_s)
         totp_used = False
         weak_polls = 0
+        static_form_polls = 0
         last_reason = "no_response_after_submit"
         while True:
-            snapshot = self._look(2500)
+            snapshot = self._look(1800)
+            if snapshot.page_busy:
+                deadline = max(deadline, min(time.monotonic() + 2.0, busy_cap))
             if snapshot.blocked_navigation:
                 return LoginResult(
                     LoginOutcome.OFF_DOMAIN, f"post_login_redirect:{snapshot.blocked_navigation}", submitted=True
@@ -586,12 +765,18 @@ class SiteFlows:
             if snapshot.detected_error_page:
                 return LoginResult(LoginOutcome.UNKNOWN, "browser_error_page_after_submit", submitted=True)
             if snapshot.detected_captcha:
+                cleared = self._wait_for_human_captcha_solve(
+                    phase, snapshot, reason=f"captcha_after_submit:{snapshot.detected_captcha}", after_submit=True
+                )
+                if cleared is not None:
+                    deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
+                    continue
                 return LoginResult(
                     LoginOutcome.CAPTCHA, f"captcha_after_submit:{snapshot.detected_captcha}", submitted=True
                 )
             fresh_lines = new_lines(before_lines, snapshot.text_lines)
             fresh_notices = new_lines(before_notices, snapshot.alerts)
-            form = find_login_form(snapshot)
+            form = find_login_form(snapshot, expect_password_step=expect_password_step)
             rejection = find_login_rejection(fresh_lines, fresh_notices)
             if rejection == "lockout":
                 return LoginResult(LoginOutcome.LOCKOUT, "lockout", submitted=True, totp_used=totp_used)
@@ -605,7 +790,36 @@ class SiteFlows:
             if form is not None:
                 if rejection:
                     return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
+                if (
+                    form.identifier is None
+                    and not expect_password_step
+                    and any(
+                        MISSING_IDENTIFIER_RE.search(line)
+                        for line in (*fresh_notices, *fresh_lines)
+                        if line and len(line) <= 200
+                    )
+                ):
+                    return LoginResult(
+                        LoginOutcome.NOT_FOUND,
+                        "missing_identifier_field_on_login_page",
+                        submitted=True,
+                        totp_used=totp_used,
+                    )
+                if any(
+                    EXTRA_IDENTIFIER_REQUIRED_RE.search(line)
+                    for line in (*fresh_notices, *fresh_lines)
+                    if line and len(line) <= 200
+                ):
+                    return LoginResult(
+                        LoginOutcome.UNSUPPORTED, "extra_identifier_required", submitted=True, totp_used=totp_used
+                    )
                 if snapshot.http_status in {400, 403} and snapshot.invisible_captcha:
+                    cleared = self._wait_for_human_captcha_solve(
+                        phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
+                    )
+                    if cleared is not None:
+                        deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
+                        continue
                     return LoginResult(
                         LoginOutcome.CAPTCHA,
                         f"captcha_after_submit:{snapshot.invisible_captcha}",
@@ -614,29 +828,76 @@ class SiteFlows:
                     )
                 last_reason = "sign_in_form_still_showing"
                 weak_polls = 0
+                if (
+                    not snapshot.page_busy
+                    and snapshot.url.split("#", 1)[0] == before_url.split("#", 1)[0]
+                    and not fresh_lines
+                    and not fresh_notices
+                ):
+                    static_form_polls += 1
+                else:
+                    static_form_polls = 0
             elif rejection:
+                # Identifier-first sites often bounce back to step 1 with an explicit rejection notice.
+                if not snapshot.has_logout and find_login_form(snapshot, expect_password_step=False) is not None:
+                    return LoginResult(LoginOutcome.REJECTED, rejection, submitted=True, totp_used=totp_used)
                 # Contradictory evidence (rejection notice present while login form is absent): never accept.
                 last_reason = f"contradictory_rejection_without_form:{rejection}"
                 weak_polls = 0
+                static_form_polls = 0
             else:
+                static_form_polls = 0
+                if (snapshot.http_status or 0) >= 500 and not snapshot.has_logout:
+                    return LoginResult(
+                        LoginOutcome.UNREACHABLE,
+                        f"server_error_http_{snapshot.http_status}",
+                        submitted=True,
+                        totp_used=totp_used,
+                    )
                 if snapshot.has_logout and not before_has_logout:
                     self.landing_url = snapshot.url
                     return LoginResult(LoginOutcome.ACCEPTED, "signed_in_page_with_sign_out", True, totp_used)
                 url_changed = snapshot.url.split("#")[0] != before_url.split("#")[0]
+                still_on_login_url = bool(AUTH_ONLY_URL_RE.search(snapshot.url))
                 sign_in_link = any(
                     el.kind in {"link", "button"} and len(el.descriptor) <= 40 and LOGIN_TEXT_RE.search(el.descriptor)
                     for el in snapshot.elements
                 )
                 has_password_box = any(el.kind == "password" and not el.disabled for el in snapshot.elements)
-                if not has_password_box and snapshot.elements and (url_changed or not sign_in_link):
+                if snapshot.page_busy or still_on_login_url:
+                    weak_polls = 0
+                elif not has_password_box and snapshot.elements and (url_changed or not sign_in_link):
                     weak_polls += 1
-                    if weak_polls >= 2:
+                    if weak_polls >= 3:
                         self.landing_url = snapshot.url
                         return LoginResult(LoginOutcome.ACCEPTED_WEAK, "form_gone_no_complaint", True, totp_used)
                 last_reason = "no_sign_in_form_but_no_proof"
-            if time.monotonic() > deadline:
+            early_static_exit = static_form_polls >= 3 and (time.monotonic() - started) >= 3.5
+            if time.monotonic() > deadline or early_static_exit:
+                if form is not None and snapshot.invisible_captcha:
+                    cleared = self._wait_for_human_captcha_solve(
+                        phase, snapshot, reason=f"captcha_after_submit:{snapshot.invisible_captcha}", after_submit=True
+                    )
+                    if cleared is not None:
+                        deadline = max(deadline, time.monotonic() + self.policy.login_result_timeout_s)
+                        static_form_polls = 0
+                        continue
+                    return LoginResult(
+                        LoginOutcome.CAPTCHA,
+                        f"captcha_after_submit:{snapshot.invisible_captcha}",
+                        submitted=True,
+                        totp_used=totp_used,
+                    )
+                diag_bits = [
+                    f"status={snapshot.http_status}",
+                    f"inv={snapshot.invisible_captcha or ''}",
+                    "notices=" + " | ".join(fresh_notices[:3]),
+                    "lines=" + " | ".join(fresh_lines[:4]),
+                ]
+                diag = mask_codes(self.box.scrub_text("; ".join(diag_bits)))[:220]
+                self.record(phase.value, "login_diag", "info", diag)
                 return LoginResult(LoginOutcome.UNKNOWN, last_reason, submitted=True, totp_used=totp_used)
-            self.session.wait(700)
+            self.session.wait(350)
 
     def _answer_totp(self, phase: Phase, snapshot: PageSnapshot, totp: TotpConfig) -> bool:
         field = next((el for el in snapshot.elements if el.kind == "otp" and not el.disabled), None)
@@ -678,7 +939,7 @@ class SiteFlows:
         for hop in range(self.policy.max_nav_hops + 1):
             snapshot = self._look()
             start_url = start_url or snapshot.url
-            gated = self._gate(snapshot)
+            snapshot, gated = self._check_gate(phase, snapshot)
             if gated is not None:
                 return result(False, gated.reason, gate=gated.outcome)
             if observe(snapshot) is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any, Callable, Protocol
 
@@ -80,9 +81,10 @@ TRANSIENT_PAGE_ERRORS = (
 class NavigationBlocked(PermissionError):
     """A top-level navigation left the account's allowed domains and was refused."""
 
-    def __init__(self, reason: str, domain: str = "") -> None:
+    def __init__(self, reason: str, domain: str = "", url: str = "") -> None:
         super().__init__(reason)
         self.domain = domain
+        self.url = url
 
 
 class SiteUnreachable(RuntimeError):
@@ -118,6 +120,30 @@ class BrowserSession(Protocol):
     def click(self, ref: str) -> None: ...
     def fill_secret(self, ref: str, handle: SecretHandle, secret_box: SecretBox) -> int: ...
     def press_key(self, key: str, ref: str | None = None) -> None: ...
+    @property
+    def is_headless(self) -> bool:
+        return self._is_headless
+
+    def bring_to_front(self) -> None:
+        """Surface the visible browser window when human assistance (e.g. solving a CAPTCHA) is needed."""
+        if self._is_headless:
+            return
+        try:
+            cdp = self._context.new_cdp_session(self._page)
+            try:
+                win = cdp.send("Browser.getWindowForTarget")
+                win_id = win.get("windowId")
+                if win_id is not None:
+                    cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+            finally:
+                cdp.detach()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
     def wait(self, ms: int = 1500) -> None: ...
     def close(self) -> None: ...
 
@@ -291,8 +317,9 @@ DOM_SNAPSHOT_JS = r"""
   const known = new Set(opts.knownPath === herePath ? (opts.known || []) : []);
   const keyOf = (d) => d.tag + '|' + d.input_type + '|' + (d.label || d.text || d.name).slice(0, 40).toLowerCase() + '|' + d.href.slice(0, 60);
 
-  const SEL = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"]';
-  const AUTH_RE = /log\s?-?in|sign\s?-?in|sign\s?-?out|log\s?-?out|account|password|security|profile|settings|register|sign\s?-?up|continue|next|submit|save|update|e-?mail|two|2fa|authenticat|verify|passkey/i;
+  const SEL = 'a, button, input, select, textarea, summary, [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="switch"], [onclick], [aria-haspopup], [aria-expanded]';
+  const AUTH_RE = /log\s?-?in|sign\s?-?in|sign\s?-?out|log\s?-?out|account|password|security|profile|settings|personal|options|tools|preferences|web\s?ui|register|sign\s?-?up|continue|next|submit|save|update|edit|change|e-?mail|two|2fa|authenticat|verify|passkey/i;
+  const MENU_CLS_RE = /(?:menu|dropdown|nav|tab|popover)[_-]?item/i;
   const forms = new Map();
   const formIndex = (el) => {
     const f = el.form || el.closest('form');
@@ -300,11 +327,25 @@ DOM_SNAPSHOT_JS = r"""
     if (!forms.has(f)) forms.set(f, forms.size);
     return forms.get(f);
   };
+  const isClickableFallback = (el, tag) => {
+    if (tag !== 'li' && tag !== 'div' && tag !== 'span') return false;
+    if (el.querySelector('input, button, a, select, textarea')) return false;
+    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 50) return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!MENU_CLS_RE.test(cls) && !AUTH_RE.test(txt)) return false;
+    try { return getComputedStyle(el).cursor === 'pointer'; } catch { return false; }
+  };
   const found = [];
   const passwordForms = new Set();
   order.forEach((el, domIndex) => {
-    if (!el.matches(SEL)) return;
     const tag = el.tagName.toLowerCase();
+    const matched = el.matches(SEL);
+    if (!matched && !isClickableFallback(el, tag)) return;
+    if (tag === 'a' && !el.hasAttribute('href') && !el.hasAttribute('onclick') && !el.getAttribute('title')) {
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (!txt && !el.querySelector('img[alt], svg')) return;
+    }
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'hidden') return;
     const rect = visibleRect(el, tag === 'input' || tag === 'select' || tag === 'textarea');
@@ -423,6 +464,12 @@ DOM_SNAPSHOT_JS = r"""
            !(n.value || '').trim()
   );
 
+  const pageBusy = (
+    document.documentElement?.getAttribute('aria-busy') === 'true' ||
+    body?.getAttribute('aria-busy') === 'true' ||
+    order.some((n) => n.getAttribute && n.getAttribute('aria-busy') === 'true' && !!visibleRect(n))
+  );
+
   let bodyText = body ? (body.innerText || '') : '';
   for (const sr of shadowRoots) {
     for (const c of sr.children) { if (c.innerText) bodyText += '\n' + c.innerText; }
@@ -432,7 +479,7 @@ DOM_SNAPSHOT_JS = r"""
     title: document.title || '',
     readyState: document.readyState,
     headings, notices, elements, iframes, otpSources,
-    dialogOpen, dialogText, logoutVisible, logoutHidden, hasEmptyHiddenCaptcha,
+    dialogOpen, dialogText, logoutVisible, logoutHidden, hasEmptyHiddenCaptcha, pageBusy,
     bodyText: bodyText.slice(0, 30000),
     elementCount: found.length,
     keys: found.slice(0, 800).map((item) => item.key),
@@ -453,12 +500,15 @@ class PlaywrightSession:
         extra_allowed_domains: tuple[str, ...] = (),
         extra_denied_domains: tuple[str, ...] = (),
         local_site_handler: Any | None = None,
+        is_headless: bool = True,
     ) -> None:
         self._pinned_domain = pinned_domain
         self._extra_allowed = tuple(extra_allowed_domains)
         self._extra_denied = tuple(extra_denied_domains)
         self._local = local_site_handler
+        self._is_headless = is_headless
         self._blocked: list[ScopeDecision] = []
+        self._blocked_urls: list[str] = []
         self._dialog_messages: list[str] = []
         self._last_status: int | None = None
         self._secrets_filled: bool = False
@@ -502,6 +552,8 @@ class PlaywrightSession:
                     decision = self._decide(req.url, require_https=secrets_filled)
                     if not decision.allowed:
                         self._blocked.append(decision)
+                        if hasattr(self, "_blocked_urls"):
+                            self._blocked_urls.append(str(req.url or ""))
                         route.abort("blockedbyclient")
                         return
             elif secrets_filled and is_write:
@@ -510,6 +562,8 @@ class PlaywrightSession:
                 if url.lower().startswith("http://"):
                     decision = self._decide(url, require_https=True)
                     self._blocked.append(decision)
+                    if hasattr(self, "_blocked_urls"):
+                        self._blocked_urls.append(url)
                     route.abort("blockedbyclient")
                     return
             if self._local is not None:
@@ -527,6 +581,7 @@ class PlaywrightSession:
             decision = self._decide(url)
             if not decision.allowed:
                 self._blocked.append(decision)
+                self._blocked_urls.append(url)
                 return decision
         return None
 
@@ -536,6 +591,7 @@ class PlaywrightSession:
 
     def _attach(self, page: Any) -> None:
         page.set_default_timeout(10_000)
+        page.set_default_navigation_timeout(15_000)
         page.on("dialog", self._on_dialog)
         page.on("response", self._on_response)
 
@@ -612,17 +668,19 @@ class PlaywrightSession:
     def goto(self, url: str) -> int | None:
         decision = self._decide(url)
         if not decision.allowed:
-            raise NavigationBlocked(decision.reason, decision.registrable_domain)
+            raise NavigationBlocked(decision.reason, decision.registrable_domain, url)
         self._blocked.clear()
+        self._blocked_urls.clear()
         self._last_status = None
         try:
-            response = self._page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            response = self._page.goto(url, wait_until="domcontentloaded", timeout=15_000)
         except Exception as exc:  # noqa: BLE001 - classified below
             message = str(exc)
             if self._blocked:
                 last = self._blocked[-1]
+                last_url = self._blocked_urls[-1] if self._blocked_urls else ""
                 raise NavigationBlocked(
-                    f"redirected_off_domain:{last.registrable_domain}", last.registrable_domain
+                    f"redirected_off_domain:{last.registrable_domain}", last.registrable_domain, last_url
                 ) from None
             for code in LOCAL_NETWORK_ERRORS:
                 if code in message:
@@ -642,8 +700,9 @@ class PlaywrightSession:
                     pass
                 off = self._check_committed_url()
                 if off is not None:
+                    last_url = self._blocked_urls[-1] if self._blocked_urls else ""
                     raise NavigationBlocked(
-                        f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain
+                        f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain, last_url
                     ) from None
                 return self._last_status
             raise SiteUnreachable(f"navigation_error:{type(exc).__name__}") from None
@@ -651,7 +710,8 @@ class PlaywrightSession:
             self._last_status = int(response.status)
         off = self._check_committed_url()
         if off is not None:
-            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain)
+            last_url = self._blocked_urls[-1] if self._blocked_urls else ""
+            raise NavigationBlocked(f"redirected_off_domain:{off.registrable_domain}", off.registrable_domain, last_url)
         return self._last_status
 
     def settle(self, timeout_ms: int = 6000) -> None:
@@ -666,11 +726,23 @@ class PlaywrightSession:
         while time.monotonic() < deadline:
             try:
                 current = self._page.evaluate(
-                    "() => [location.href, document.querySelectorAll('*').length, document.readyState]"
+                    "() => {"
+                    "  let busy = document.documentElement?.getAttribute('aria-busy') === 'true'"
+                    "    || document.body?.getAttribute('aria-busy') === 'true';"
+                    "  if (!busy) {"
+                    "    for (const el of document.querySelectorAll('[aria-busy=\"true\"]')) {"
+                    "      const s = getComputedStyle(el);"
+                    "      if (s.display === 'none' || s.visibility === 'hidden') continue;"
+                    "      const r = el.getBoundingClientRect();"
+                    "      if (r.width > 0 && r.height > 0) { busy = true; break; }"
+                    "    }"
+                    "  }"
+                    "  return [location.href, document.querySelectorAll('*').length, document.readyState, busy];"
+                    "}"
                 )
             except Exception:  # noqa: BLE001 - mid-navigation
                 current = None
-            if current is not None and current == previous and current[2] != "loading":
+            if current is not None and current == previous and current[2] != "loading" and not current[3]:
                 stable += 1
                 if stable >= 2:
                     return
@@ -678,7 +750,7 @@ class PlaywrightSession:
                 stable = 0
             previous = current
             try:
-                self._page.wait_for_timeout(300)
+                self._page.wait_for_timeout(150)
             except Exception:  # noqa: BLE001
                 return
 
@@ -743,6 +815,7 @@ class PlaywrightSession:
             raw["notices"] = list(raw.get("notices") or []) + list(child.get("notices") or [])
             raw["otpSources"] = list(raw.get("otpSources") or []) + list(child.get("otpSources") or [])
             raw["logoutVisible"] = bool(raw.get("logoutVisible")) or bool(child.get("logoutVisible"))
+            raw["pageBusy"] = bool(raw.get("pageBusy")) or bool(child.get("pageBusy"))
         return raw
 
     def _build_snapshot(self, raw: dict[str, Any], secret_box: SecretBox) -> PageSnapshot:
@@ -823,13 +896,19 @@ class PlaywrightSession:
         ):
             error_page = "chrome_error_page"
         blocked: str | None = None
+        blocked_url: str | None = None
         if raw_url.startswith(("http://", "https://")):
             url_decision = self._decide(raw_url)
             if not url_decision.allowed:
                 blocked = url_decision.registrable_domain or url_decision.host or "off_domain"
+                blocked_url = raw_url
                 self._blocked.append(url_decision)
+                if hasattr(self, "_blocked_urls"):
+                    self._blocked_urls.append(raw_url)
         if blocked is None and self._blocked and error_page:
             blocked = self._blocked[-1].registrable_domain
+            blocked_urls = getattr(self, "_blocked_urls", None)
+            blocked_url = blocked_urls[-1] if blocked_urls else None
 
         captcha = detect_captcha(
             url,
@@ -873,8 +952,10 @@ class PlaywrightSession:
             dialog_open=bool(raw.get("dialogOpen", False)),
             dialog_text=dialog_text,
             blocked_navigation=blocked,
+            blocked_navigation_url=blocked_url,
             http_status=self._last_status,
             invisible_captcha=invisible_captcha,
+            page_busy=bool(raw.get("pageBusy", False)),
         )
 
     # -- actions ---------------------------------------------------------------
@@ -1062,6 +1143,30 @@ class PlaywrightSession:
             self._page.keyboard.press(key)
         self._after_action()
 
+    @property
+    def is_headless(self) -> bool:
+        return self._is_headless
+
+    def bring_to_front(self) -> None:
+        """Surface the visible browser window when human assistance (e.g. solving a CAPTCHA) is needed."""
+        if self._is_headless:
+            return
+        try:
+            cdp = self._context.new_cdp_session(self._page)
+            try:
+                win = cdp.send("Browser.getWindowForTarget")
+                win_id = win.get("windowId")
+                if win_id is not None:
+                    cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+            finally:
+                cdp.detach()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
     def wait(self, ms: int = 1500) -> None:
         try:
             self._page.wait_for_timeout(min(max(ms, 200), 10_000))
@@ -1087,20 +1192,20 @@ class PlaywrightSession:
 
 
 class PlaywrightBrowserFactory:
-    """Keeps one Chromium process and hands out a fresh, isolated context per session."""
+    """Keeps one Chromium process per worker thread and hands out a fresh, isolated context per session."""
 
     def __init__(self, *, local_site_factory: Callable[[], Any] | None = None) -> None:
         # `local_site_factory` exists only for the self-test and pytest: it serves fake sites from
         # memory and aborts every other request. No CLI flag or environment variable reaches it.
         self._local_site_factory = local_site_factory
-        self._pw: Any | None = None
-        self._browser: Any | None = None
-        self._headless: bool | None = None
+        self._tls = threading.local()
 
     def _ensure_browser(self, headless: bool) -> Any:
-        if self._browser is not None and self._headless == headless and self._browser.is_connected():
-            return self._browser
-        self.close()
+        browser = getattr(self._tls, "browser", None)
+        cur_headless = getattr(self._tls, "headless", None)
+        if browser is not None and cur_headless == headless and browser.is_connected():
+            return browser
+        self.close_thread()
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -1109,24 +1214,31 @@ class PlaywrightBrowserFactory:
                 "Chromium once with `uv run --with playwright playwright install chromium`."
             ) from exc
         try:
-            self._pw = sync_playwright().start()
+            pw = sync_playwright().start()
+            self._tls.pw = pw
             if self._local_site_factory is None:
+                args = ["--disable-blink-features=AutomationControlled"]
+                if headless:
+                    # Use Chrome's full new headless mode so invisible runs keep real Chrome's TLS/HTTP2
+                    # fingerprint and never pop OS windows over the user's work.
+                    args.insert(0, "--headless=new")
                 launch_kwargs: dict[str, Any] = {
                     "headless": headless,
-                    "args": ["--disable-blink-features=AutomationControlled"],
+                    "args": args,
                     "ignore_default_args": ["--enable-automation"],
                 }
                 try:
-                    self._browser = self._pw.chromium.launch(channel="chrome", **launch_kwargs)
+                    browser = pw.chromium.launch(channel="chrome", **launch_kwargs)
                 except Exception:  # noqa: BLE001 - fall back to bundled Chromium if Chrome is not installed
-                    self._browser = self._pw.chromium.launch(**launch_kwargs)
+                    browser = pw.chromium.launch(**launch_kwargs)
             else:
-                self._browser = self._pw.chromium.launch(headless=headless)
+                browser = pw.chromium.launch(headless=headless)
+            self._tls.browser = browser
         except Exception as exc:  # noqa: BLE001
-            self.close()
+            self.close_thread()
             raise BrowserLaunchError(f"Chromium failed to start: {str(exc).splitlines()[0][:200]}") from None
-        self._headless = headless
-        return self._browser
+        self._tls.headless = headless
+        return browser
 
     def open_session(
         self,
@@ -1144,14 +1256,16 @@ class PlaywrightBrowserFactory:
                 extra_allowed_domains=extra_allowed_domains,
                 extra_denied_domains=extra_denied_domains,
                 local_site_handler=self._local_site_factory() if self._local_site_factory else None,
+                is_headless=headless,
             )
         except Exception as exc:  # noqa: BLE001
             raise BrowserLaunchError(f"Browser context failed: {str(exc).splitlines()[0][:200]}") from None
 
-    def close(self) -> None:
+    def close_thread(self) -> None:
+        """Close the calling thread's Chromium process and Playwright driver (must run on the owning thread)."""
         for closer in (
-            getattr(self._browser, "close", None),
-            getattr(self._pw, "stop", None),
+            getattr(getattr(self._tls, "browser", None), "close", None),
+            getattr(getattr(self._tls, "pw", None), "stop", None),
         ):
             if closer is None:
                 continue
@@ -1159,6 +1273,9 @@ class PlaywrightBrowserFactory:
                 closer()
             except Exception:  # noqa: BLE001
                 pass
-        self._browser = None
-        self._pw = None
-        self._headless = None
+        self._tls.browser = None
+        self._tls.pw = None
+        self._tls.headless = None
+
+    def close(self) -> None:
+        self.close_thread()

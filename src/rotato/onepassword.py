@@ -284,6 +284,37 @@ class OnePasswordAdapter:
             return item
         return self._bridge.call(lambda client: client.items.put(item))
 
+    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
+        """Append a redirected HTTPS URL to the item's websites list (preserving existing URLs) with readback."""
+        clean = (url or "").strip()
+        if not clean.startswith("https://"):
+            raise OnePasswordError("Refusing to add non-HTTPS website URL to 1Password item")
+        if self.dry_run:
+            return True
+        item = self.get_item(item_id, vault_id)
+        existing_urls = self._extract_urls(item)
+        norm_new = clean.rstrip("/").lower()
+        if any(u.rstrip("/").lower() == norm_new for u in existing_urls):
+            return False
+        try:
+            from onepassword.types import AutofillBehavior, Website
+        except ImportError as exc:
+            raise OnePasswordError("onepassword-sdk is required to update website URLs") from exc
+        websites = list(getattr(item, "websites", None) or [])
+        websites.append(
+            Website(
+                url=clean,
+                label="updated-redirect",
+                autofillBehavior=AutofillBehavior.ANYWHEREONWEBSITE,
+            )
+        )
+        item.websites = websites
+        self.put_item(item)
+        verify = self.get_item(item_id, vault_id)
+        if not any(u.rstrip("/").lower() == norm_new for u in self._extract_urls(verify)):
+            raise OnePasswordError(f"Website URL update readback check failed for item {item_id}")
+        return True
+
     def archive_item(self, item_id: str, vault_id: str) -> None:
         """Move an item to 1Password's reversible Archive (never permanently deletes)."""
         if self.dry_run:

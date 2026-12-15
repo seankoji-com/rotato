@@ -100,6 +100,15 @@ class InMemoryVault:
         self.items[item_id].pop("staged_totp_uri", None)
         self.ops.append(("promote_totp", item_id))
 
+    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
+        urls = list(self.items[item_id].get("urls") or [])
+        if any(u.rstrip("/").lower() == url.rstrip("/").lower() for u in urls):
+            return False
+        urls.append(url)
+        self.items[item_id]["urls"] = urls
+        self.ops.append(("add_website_url", item_id))
+        return True
+
     def archive_item(self, item_id: str, vault_id: str) -> None:
         self.items[item_id]["archived"] = True
         self.ops.append(("archive", item_id))
@@ -291,10 +300,15 @@ def scenarios() -> list[Scenario]:
         Scenario(
             "login-moved-off-domain",
             _site("moved.test", login_redirect_host="sso.elsewhere.test"),
-            AccountState.SKIPPED_OFF_DOMAIN,
-            "sign-in redirects to a domain this account never had: refuse to follow",
+            AccountState.DOMAIN_UPDATED,
+            "sign-in redirects to another safe HTTPS domain: save the new URL to vault without typing any secret",
             max_logins=0,
             expect_changed=False,
+            check=lambda run: (
+                None
+                if "https://sso.elsewhere.test/" in (run.item.get("urls") or [])
+                else "redirected HTTPS URL was not appended to vault item"
+            ),
         ),
         Scenario(
             "dead-site",

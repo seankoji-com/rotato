@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,7 @@ from rotato.llm_client import (
     SubprocessCLIPlanner,
     resolve_planner_preset,
 )
-from rotato.models import ENGINE_VERSION, AccountTarget, RunPolicy
+from rotato.models import ENGINE_VERSION, AccountState, AccountTarget, RunPolicy
 from rotato.onepassword import OnePasswordAdapter
 from rotato.state import RunLockError, StateStore, acquire_run_lock, parse_state
 from rotato.vault import VaultAdapter
@@ -48,14 +49,15 @@ STATE_ADVICE: dict[str, str] = {
     "STAGED_UNVERIFIED": (
         "Unproven change. Try `uplift_staged_password` first, then the saved password (or check `uplift_staged_totp`)."
     ),
-    "SKIPPED_CAPTCHA": "Bot protection. Rotate by hand in your own browser.",
+    "DOMAIN_UPDATED": "Login redirected to a new HTTPS domain; added that URL to 1Password (no password typed yet).",
+    "SKIPPED_CAPTCHA": "Bot protection (re-run with --pause-on-captcha to solve interactively in Chrome).",
     "SKIPPED_MFA_CHALLENGE": "The site asked for a second factor. Rotate by hand.",
-    "SKIPPED_LOGIN_REJECTED": "The site refused the saved credentials. The vault entry may be stale.",
-    "SKIPPED_LOCKED_OUT": "The site reported a lockout or disabled account. Check the account by hand.",
+    "SKIPPED_LOGIN_REJECTED": "The site refused the saved credentials (archivable via `rotato archive-dead`).",
+    "SKIPPED_LOCKED_OUT": "The site reported a lockout or disabled account. Left untouched for manual recovery.",
     "SKIPPED_LOGIN_NOT_FOUND": "No sign-in form found. The site may have changed, or uses single sign-on.",
-    "SKIPPED_OFF_DOMAIN": "Sign-in now lives on another domain. Add that URL to the vault item if it is right.",
-    "SKIPPED_UNREACHABLE": "The site did not answer. It may be gone; consider archiving the entry.",
-    "SKIPPED_UNSUPPORTED_AUTH": "No usable username/password for this entry.",
+    "SKIPPED_OFF_DOMAIN": "Redirected to a denied or generic third-party identity provider; URL was not auto-added.",
+    "SKIPPED_UNREACHABLE": "The site did not answer (dead DNS is archivable via `rotato archive-dead`).",
+    "SKIPPED_UNSUPPORTED_AUTH": "Possible SSO, phone-only login, or incomplete vault entry. Left untouched for review.",
     "FAILED_NO_CHANGE": (
         "Signed in but could not change the password automatically. "
         "Any typed candidate is archived in `uplift_unused_password`."
@@ -200,13 +202,15 @@ def _planner(
 
 def _progress_writer(state_dir: Path, phase: str):
     progress_path = state_dir / "progress.json"
+    lock = threading.Lock()
 
     def write(done: int, total: int, label: str) -> None:
-        progress_path.write_text(
-            json.dumps({"active": True, "phase": phase, "done": done, "total": total, "label": label}),
-            encoding="utf-8",
-        )
-        print(f"    {label}", file=sys.stderr, flush=True)
+        with lock:
+            progress_path.write_text(
+                json.dumps({"active": True, "phase": phase, "done": done, "total": total, "label": label}),
+                encoding="utf-8",
+            )
+            print(f"    {label}", file=sys.stderr, flush=True)
 
     def clear() -> None:
         try:
@@ -416,7 +420,14 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         password_length=args.password_length,
         dry_run=args.dry_run,
         headless=not args.headed,
-        headed_fallback_on_bot_wall=not args.no_headed_fallback,
+        headed_fallback_on_bot_wall=bool(getattr(args, "headed_fallback", False)) and not args.no_headed_fallback,
+        pause_on_captcha=args.pause_on_captcha,
+        captcha_wait_s=max(10.0, min(float(args.captcha_wait_s), 600.0)),
+        workers=(
+            max(1, min(int(args.workers), 8))
+            if args.workers is not None
+            else (1 if (args.headed or args.pause_on_captcha or args.dry_run) else 4)
+        ),
         extra_denied_domains=_merge_denied(cfg, args.deny_domain),
         extra_allowed_domains=_merge_allowed(cfg, args.allow_domain),
     )
@@ -461,6 +472,20 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
                 indent=2,
             )
         )
+        target_by_id = {t.item_id: t for t in targets}
+        followup_groups = (
+            (AccountState.DOMAIN_UPDATED, "DOMAIN UPDATED (1Password URL appended)"),
+            (AccountState.SKIPPED_LOCKED_OUT, "LOCKED OUT — MANUAL RECOVERY (left untouched)"),
+            (AccountState.SKIPPED_UNSUPPORTED_AUTH, "UNSUPPORTED / POSSIBLE SSO (left untouched)"),
+        )
+        for st_val, heading in followup_groups:
+            hits = [r for r in batch.results if r.state is st_val]
+            if not hits:
+                continue
+            print(f"\n== {heading} ({len(hits)}) ==", file=sys.stderr)
+            for r in hits:
+                dom = target_by_id[r.item_id].registrable_domain if r.item_id in target_by_id else r.item_id
+                print(f"  - {dom:<32} {r.reason[:100]}", file=sys.stderr)
         _emit_result(
             {
                 "command": "run",
@@ -618,12 +643,13 @@ def cmd_report(args: argparse.Namespace, _cfg: RotatoConfig) -> int:
         grouped = state.report()
     finally:
         state.close()
-    order = ["attention", "completed", "manual", "skipped", "retry", "pending"]
+    order = ["attention", "completed", "updated", "manual", "skipped", "retry", "pending"]
     titles = {
         "attention": "NEEDS YOU",
         "completed": "DONE",
+        "updated": "DOMAIN UPDATED (1Password URL appended)",
         "manual": "SIGNED IN, NOT CHANGED (do by hand)",
-        "skipped": "SKIPPED (do by hand, or ignore)",
+        "skipped": "SKIPPED (left untouched — review locked-out & SSO; archive dead via `rotato archive-dead`)",
         "retry": "WILL RETRY",
         "pending": "NOT STARTED",
     }
@@ -842,9 +868,31 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
         "--headed", action="store_true", help="Show the Chromium window (recommended to reduce WAF/CAPTCHA walls)"
     )
     p_run.add_argument(
+        "--headed-fallback",
+        action="store_true",
+        help="Opt in to a single visible Chrome retry when headless hits a WAF/HTTP2/bot wall",
+    )
+    p_run.add_argument(
         "--no-headed-fallback",
         action="store_true",
-        help="Disable automatic single headed Chrome retry when headless hits a WAF/HTTP2/bot wall",
+        help="Explicitly disable headed Chrome fallback (default behavior)",
+    )
+    p_run.add_argument(
+        "--pause-on-captcha",
+        action="store_true",
+        help="When a site shows a CAPTCHA, open/focus Chrome and pause for you to solve it instead of skipping",
+    )
+    p_run.add_argument(
+        "--captcha-wait-s",
+        type=float,
+        default=120.0,
+        help="Seconds to wait for you to solve a CAPTCHA when --pause-on-captcha is set (default: 120)",
+    )
+    p_run.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel headless browser workers (1-8; default: 4 when headless, 1 when --headed or --pause-on-captcha)",
     )
     p_run.add_argument("--no-totp", action="store_true", help="Rotate passwords only; skip authenticator enrolment")
     p_run.add_argument(

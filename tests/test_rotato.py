@@ -2596,3 +2596,622 @@ def test_hitrate_ref_shift_after_password_fill_does_not_skip_submit(tmp_path: Pa
         assert op.items["item-0"]["password"] == site.password != OLD
     finally:
         store.close()
+
+
+def test_hitrate_pause_on_captcha_promotes_to_headed_and_resumes_when_user_solves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With pause_on_captcha=True, headless CAPTCHA promotes to headed, waits passively, and resumes once cleared."""
+    from rotato.flows import SiteFlows
+
+    monkeypatch.setattr("rotato.harness._display_available", lambda: True)
+    brought_to_front = 0
+    polls = 0
+
+    class _CaptchaSession:
+        is_headless = False
+
+        def __init__(self) -> None:
+            self._cleared = False
+
+        def bring_to_front(self) -> None:
+            nonlocal brought_to_front
+            brought_to_front += 1
+
+        def wait(self, _ms: int = 0) -> None:
+            nonlocal polls
+            polls += 1
+            if polls >= 2:
+                self._cleared = True
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return PageSnapshot(
+                url="https://cap.example/login",
+                title="Sign in",
+                headings=("Sign in",),
+                alerts=(),
+                elements=(
+                    _el("e1", "input", "email", label="Email", form=0),
+                    _el("e2", "input", "password", label="Password", form=0),
+                    _el("e3", "button", "submit", text="Log in", form=0),
+                ),
+                detected_captcha=None if self._cleared else "recaptcha",
+            )
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    sess = _CaptchaSession()
+    flows = SiteFlows(
+        session=sess,  # type: ignore[arg-type]
+        target=_target("i1", "cap.example"),
+        secret_box=box,
+        policy=RunPolicy(headless=False, pause_on_captcha=True, captcha_wait_s=15.0),
+        record=lambda *_a, **_kw: None,
+        planner=None,
+    )
+    snap_after, gated = flows._check_gate(Phase.LOGIN, sess.snapshot(box))
+    assert brought_to_front == 1
+    assert polls == 2
+    assert gated is None
+    assert snap_after.detected_captcha is None
+
+    # Japanese invalid-credential phrasing classifies as bad_credentials
+    from rotato.classify import find_login_rejection
+
+    assert find_login_rejection(["メールアドレスまたはパスワードが正しくありません。"], []) == "bad_credentials"
+
+
+def test_hitrate_clickable_hrefless_anchors_and_spa_menu_items(tmp_path: Path) -> None:
+    """Real Chromium: href-less <a> toolbar links and cursor:pointer menu <li> items are collected and clickable."""
+    from rotato.browser import PlaywrightBrowserFactory
+    from rotato.virtual_sites import VirtualRouter, VirtualSite
+
+    class _SpaMenuRouter(VirtualRouter):
+        def _respond(self, site: VirtualSite, method: str, path: str, form: dict[str, str]):  # type: ignore[override]
+            if path == "/account" and method == "GET":
+                return (
+                    200,
+                    {},
+                    """<!doctype html><html><head><title>App</title><style>
+                      .menu-item { cursor: pointer; display: inline-block; padding: 8px; }
+                    </style></head><body>
+                    <h1>Dashboard</h1>
+                    <a id="opts" title="Options" onclick="location.href='/account/security'">Tools</a>
+                    <ul class="sidebar">
+                      <li class="el-menu-item menu-item" onclick="location.href='/account/security'">Personal</li>
+                    </ul>
+                    <a href="/logout">Sign out</a>
+                    </body></html>""",
+                )
+            return super()._respond(site, method, path, form)
+
+    site = VirtualSite("spamenu.example", username="pat@mailbox.test", password=OLD)
+    factory = PlaywrightBrowserFactory(local_site_factory=lambda: _SpaMenuRouter({"spamenu.example": site}))
+    sess = factory.open_session(pinned_domain="spamenu.example", headless=True)
+    try:
+        sess.goto("https://spamenu.example/account")
+        snap = sess.snapshot(SecretBox())
+        descs = [e.descriptor for e in snap.elements]
+        assert any("options" in d or "tools" in d for d in descs), descs
+        assert any("personal" in d for d in descs), descs
+    finally:
+        sess.close()
+        factory.close()
+
+
+def test_hitrate_single_field_settings_password_and_otp_submit_avoid() -> None:
+    """Single bare Password + Save in authenticated settings dialog maps; re-auth rejected; OTP button avoided."""
+    from rotato.classify import pick_submit
+
+    # 1. Single bare Password + Save in authenticated Options/WebUI dialog -> accepted
+    snap_settings = PageSnapshot(
+        url="https://nas.example/",
+        title="WebUI Options",
+        headings=("Options",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "text", label="Username", form=0),
+            _el("e2", "input", "password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Save", form=0),
+        ),
+        has_logout=True,
+        text_lines=("WebUI Authentication",),
+    )
+    assert find_change_form(snap_settings, authenticated=False) is None
+    cf = find_change_form(snap_settings, authenticated=True)
+    assert cf is not None and cf.new.ref == "e2" and cf.submit is not None and cf.submit.ref == "e3"
+
+    # 2. Re-auth modal ("Confirm your password") MUST still be rejected even with authenticated=True
+    snap_reauth = PageSnapshot(
+        url="https://app.example/settings",
+        title="Settings",
+        headings=("Confirm your password",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "password", label="Password", form=0),
+            _el("e2", "button", "submit", text="Save", form=0),
+        ),
+        has_logout=True,
+        text_lines=("Please confirm your password to continue.",),
+    )
+    assert find_change_form(snap_reauth, authenticated=True) is None
+
+    # 3. pick_submit avoids "OTP" button when "Login" exists
+    e_pw = _el("e2", "input", "password", label="Password", form=0)
+    e_otp = _el("e3", "button", "submit", text="OTP", form=0)
+    e_login = _el("e4", "button", "submit", text="Login", form=0)
+    picked = pick_submit([e_pw, e_otp, e_login], {"e2": 0, "e3": 1, "e4": 2}, after=e_pw)
+    assert picked is not None and picked.ref == "e4"
+
+
+def test_domain_updated_on_safe_https_redirect_and_refuses_shared_idp(tmp_path: Path) -> None:
+    """Safe HTTPS redirects append the URL and finish DOMAIN_UPDATED; shared IdPs stay SKIPPED_OFF_DOMAIN."""
+    from rotato.scope import is_safe_redirect_domain_update
+
+    assert is_safe_redirect_domain_update("https://www.byda.com.au/login").allowed
+    assert not is_safe_redirect_domain_update("http://www.byda.com.au/login").allowed
+    assert not is_safe_redirect_domain_update("https://accounts.google.com/signin").allowed
+    assert not is_safe_redirect_domain_update("https://my-app.auth.ap-southeast-2.amazoncognito.com/login").allowed
+    assert not is_safe_redirect_domain_update("https://my.1password.com/signin").allowed
+
+    # Archiving strictly targets bad_creds and ERR_NAME_NOT_RESOLVED (never DOMAIN_UPDATED, LOCKED_OUT, UNSUPPORTED)
+    assert is_archivable_non_functional(AccountState.SKIPPED_LOGIN_REJECTED, "login:bad_credentials")
+    assert is_archivable_non_functional(AccountState.SKIPPED_UNREACHABLE, "login:ERR_NAME_NOT_RESOLVED")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_UNREACHABLE, "login:http_502")
+    assert not is_archivable_non_functional(AccountState.DOMAIN_UPDATED, "domain_updated:old.example->new.example")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_LOCKED_OUT, "login:lockout")
+    assert not is_archivable_non_functional(AccountState.SKIPPED_UNSUPPORTED_AUTH, "social_sso")
+
+    class _RedirectFlows(FakeFlows):
+        def __init__(self, *, session: Any, target: AccountTarget, secret_box: SecretBox, **_kw: Any) -> None:
+            super().__init__(session=session, target=target, secret_box=secret_box, **_kw)
+            self._domain = target.registrable_domain
+
+        def login(self, handle: SecretHandle, *, totp: Any = None, phase: Phase = Phase.LOGIN) -> LoginResult:
+            if self._domain == "oldbrand.example":
+                return LoginResult(
+                    LoginOutcome.OFF_DOMAIN,
+                    "redirected_off_domain:newbrand.example",
+                    submitted=False,
+                    redirect_url="https://login.newbrand.example/auth?token=abc",
+                )
+            return LoginResult(
+                LoginOutcome.OFF_DOMAIN,
+                "redirected_off_domain:google.com",
+                submitted=False,
+                redirect_url="https://accounts.google.com/o/oauth2/auth",
+            )
+
+    sites = {"oldbrand.example": FakeSite(), "ssoonly.example": FakeSite()}
+    FakeFlows.sites = sites
+    targets = [_target("item-0", "oldbrand.example"), _target("item-1", "ssoonly.example")]
+    op = InMemoryVault(
+        {
+            "item-0": {
+                "username": "pat",
+                "email": "pat@mailbox.test",
+                "password": OLD,
+                "urls": ["https://oldbrand.example/"],
+            },
+            "item-1": {
+                "username": "pat",
+                "email": "pat@mailbox.test",
+                "password": OLD,
+                "urls": ["https://ssoonly.example/"],
+            },
+        }
+    )
+    store = StateStore(tmp_path / "state")
+    try:
+        harness = UpliftHarness(
+            vault=op,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(sites),
+            policy=RunPolicy(),
+            flows_factory=_RedirectFlows,
+            network_check=lambda: True,
+        )
+        batch = harness.run_batch(targets)
+        assert batch.results[0].state == AccountState.DOMAIN_UPDATED
+        assert "https://login.newbrand.example/" in op.items["item-0"]["urls"]
+        assert "https://oldbrand.example/" in op.items["item-0"]["urls"]
+        # Generic shared IdP redirect MUST NOT touch vault URLs and stays SKIPPED_OFF_DOMAIN
+        assert batch.results[1].state == AccountState.SKIPPED_OFF_DOMAIN
+        assert op.items["item-1"]["urls"] == ["https://ssoonly.example/"]
+    finally:
+        store.close()
+
+
+def test_hitrate_iter6_change_current_password_step2_signup_guard_and_diagnostics() -> None:
+    """Iteration 6 fixes: 'Change current password' role, step-2 password recognition, signup guard, and rejections."""
+    from rotato.classify import detect_captcha, find_login_rejection, password_role
+    from rotato.flows import SiteFlows
+
+    # 1. 'Change current password' placeholder in authenticated WebUI dialog maps to 'new' and finds footer Save
+    pw_el = _el("e42", "input", "password", label="Password", placeholder="Change current password", form=0)
+    assert password_role(pw_el) == "new"
+    snap_webui = PageSnapshot(
+        url="https://nas.example/",
+        title="WebUI",
+        headings=("Options",),
+        alerts=(),
+        elements=(
+            _el("e41", "input", "text", label="Username", form=0),
+            pw_el,
+            _el("e73", "button", text="Save", form=-1),
+        ),
+        has_logout=True,
+        text_lines=("Options", "WebUI", "Authentication"),
+    )
+    cf = find_change_form(snap_webui, authenticated=True)
+    assert cf is not None and cf.new.ref == "e42" and cf.submit is not None and cf.submit.ref == "e73"
+
+    # 2. Step 2 of an identifier-first flow lacks 'Sign in', yet MUST match with expect_password_step
+    snap_step2 = PageSnapshot(
+        url="https://files.example/w/workspace",
+        title="Workspace",
+        headings=(),
+        alerts=(),
+        elements=(
+            _el("e1", "button", text="Edit", form=-1),
+            _el("e2", "input", "password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Next", form=0),
+        ),
+        text_lines=("Edit", "Password", "Show", "Forgot password?"),
+    )
+    assert find_login_form(snap_step2) is None
+    step2_form = find_login_form(snap_step2, expect_password_step=True)
+    assert step2_form is not None and step2_form.password is not None and step2_form.password.ref == "e2"
+
+    # 3. _find_identifier_first MUST NOT treat a 'Create Your Account' signup page as a login form
+    snap_signup = PageSnapshot(
+        url="https://auth.example/u/signup",
+        title="Sign up",
+        headings=("Create Your Account",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "email", label="Email address", form=0),
+            _el("e2", "button", "submit", text="Continue", form=0),
+            _el("e3", "a", text="Log in", href="/u/login"),
+        ),
+    )
+    assert find_login_form(snap_signup) is None
+
+    # 4. Broadened LOGIN_REJECT_RE, BOT_WALL_RE, EXTRA_IDENTIFIER_REQUIRED_RE, and post-submit HTTP 500
+    for msg in (
+        "We couldn't verify your account with that information.",
+        "バファローズIDまたはメールアドレスまたはパスワードが違います。",
+        "This password is not correct for this email address.",
+        "There is no registered user with that username and password.",
+        "Your email address or password was not entered correctly. Please try again.",
+        "Password must contain max 25 characters",
+    ):
+        assert find_login_rejection([msg], []) == "bad_credentials", msg
+
+    assert detect_captcha(
+        "https://chat.example/login", "Login", "Wait! Are you human? Please confirm you’re not a robot."
+    )
+
+    class _StaticSession:
+        def __init__(self, snap: PageSnapshot) -> None:
+            self._snap = snap
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return self._snap
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> None:
+            return None
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+
+    # HTTP 500 server crash after submit -> UNREACHABLE
+    snap_500 = PageSnapshot(
+        url="https://broken.example/login",
+        title="Error",
+        headings=(),
+        alerts=(),
+        elements=(),
+        http_status=500,
+        text_lines=("An error occurred during processing.",),
+    )
+    f500 = SiteFlows(
+        session=_StaticSession(snap_500),  # type: ignore[arg-type]
+        target=_target("i500", "broken.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.1),
+        record=lambda *_a, **_kw: None,
+    )
+    res_500 = f500._await_login_result(Phase.LOGIN, "https://broken.example/login", (), (), False, None)
+    assert res_500.outcome is LoginOutcome.UNREACHABLE
+
+    # 3-field login asking for Account ID -> UNSUPPORTED
+    snap_iam = PageSnapshot(
+        url="https://iam.example/signin",
+        title="Sign in",
+        headings=("Sign in",),
+        alerts=("Account is required",),
+        elements=(
+            _el("e1", "input", "text", label="Username", form=0),
+            _el("e2", "input", "password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Sign in", form=0),
+        ),
+        text_lines=("Account is required",),
+    )
+    fiam = SiteFlows(
+        session=_StaticSession(snap_iam),  # type: ignore[arg-type]
+        target=_target("iiam", "iam.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.1),
+        record=lambda *_a, **_kw: None,
+    )
+    res_iam = fiam._await_login_result(Phase.LOGIN, "https://iam.example/signin", (), (), False, None)
+    assert res_iam.outcome is LoginOutcome.UNSUPPORTED
+
+
+def test_parallel_workers_run_concurrently_and_close_threads(tmp_path: Path) -> None:
+    """run_batch(workers=4) processes multiple accounts in parallel and calls close_thread() per worker."""
+    import threading
+    import time
+
+    state = StateStore(tmp_path / "state")
+    targets = [_target(f"p{i}", f"site{i}.example") for i in range(6)]
+    closed_threads: list[int] = []
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    class _ConcurrentFactory:
+        def open_session(self, **_kw: Any) -> Any:
+            return FakeSession()
+
+        def close_thread(self) -> None:
+            with lock:
+                closed_threads.append(threading.get_ident())
+
+        def close(self) -> None:
+            return None
+
+    class _SlowFlows:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def login(self, *_a: Any, **_kw: Any) -> LoginResult:
+            nonlocal active, peak_active
+            with lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            time.sleep(0.15)
+            with lock:
+                active -= 1
+            return LoginResult(LoginOutcome.NOT_FOUND, "no_sign_in_form_or_link")
+
+    vault = InMemoryVault(
+        {t.item_id: {"username": "pat", "email": "pat@mailbox.test", "password": OLD} for t in targets}
+    )
+    harness = UpliftHarness(
+        vault=vault,
+        state=state,
+        browser_factory=_ConcurrentFactory(),
+        policy=RunPolicy(workers=4, headless=True),
+        flows_factory=_SlowFlows,
+        network_check=lambda: True,
+    )
+    t0 = time.monotonic()
+    batch = harness.run_batch(targets, resume=False)
+    elapsed = time.monotonic() - t0
+    state.close()
+
+    assert batch.processed == 6
+    assert not batch.halted
+    assert peak_active >= 2
+    assert elapsed < 0.75
+    assert len(set(closed_threads)) >= 2
+
+
+def test_page_busy_extends_login_wait_and_caps_permanently_busy() -> None:
+    """aria-busy extends login wait past login_result_timeout_s, blocks weak accept, and respects busy_wait_cap_s."""
+    import time
+
+    class _SeqSession:
+        def __init__(self, snaps: list[PageSnapshot]) -> None:
+            self._snaps = snaps
+            self._idx = 0
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            snap = self._snaps[min(self._idx, len(self._snaps) - 1)]
+            self._idx += 1
+            return snap
+
+        def settle(self, _ms: int = 0) -> None:
+            time.sleep(0.04)
+
+        def wait(self, _ms: int = 0) -> None:
+            time.sleep(0.02)
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    busy_form = PageSnapshot(
+        url="https://slow.example/login",
+        title="Sign in",
+        headings=("Sign in",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "text", label="Email", form=0),
+            _el("e2", "input", "password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Sign in", form=0),
+        ),
+        page_busy=True,
+    )
+    busy_loading = PageSnapshot(
+        url="https://slow.example/loading",
+        title="Loading",
+        headings=(),
+        alerts=(),
+        elements=(_el("e1", "a", "", text="Help", href="/help"),),
+        page_busy=True,
+    )
+    signed_in = PageSnapshot(
+        url="https://slow.example/account",
+        title="Account",
+        headings=("Account",),
+        alerts=(),
+        elements=(_el("e1", "a", "", text="Sign out", href="/logout"),),
+        has_logout=True,
+        page_busy=False,
+    )
+
+    flows = SiteFlows(
+        session=_SeqSession([busy_form, busy_form, busy_loading, busy_loading, busy_loading, signed_in]),  # type: ignore[arg-type]
+        target=_target("ibusy", "slow.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.05, busy_wait_cap_s=1.0),
+        record=lambda *_a, **_kw: None,
+    )
+    res = flows._await_login_result(Phase.LOGIN, "https://slow.example/login", (), (), False, None)
+    assert res.outcome is LoginOutcome.ACCEPTED
+
+    stuck = SiteFlows(
+        session=_SeqSession([busy_form]),  # type: ignore[arg-type]
+        target=_target("istuck", "slow.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.05, busy_wait_cap_s=0.15),
+        record=lambda *_a, **_kw: None,
+    )
+    t0 = time.monotonic()
+    res_stuck = stuck._await_login_result(Phase.LOGIN, "https://slow.example/login", (), (), False, None)
+    assert res_stuck.outcome is LoginOutcome.UNKNOWN
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_decoy_password_field_ignored_in_login_form() -> None:
+    """Autofill-trap decoy password inputs (e.g. name='fake-password-element') must not hide the real login field."""
+    snap = PageSnapshot(
+        url="https://files.example/login",
+        title="Sign in",
+        headings=("Sign in",),
+        alerts=(),
+        elements=(
+            _el("e1", "input", "password", name="fake-password-element", form=0),
+            _el("e2", "input", "password", name="password", label="Password", form=0),
+            _el("e3", "button", "submit", text="Sign in", form=0),
+        ),
+    )
+    form = find_login_form(snap, expect_password_step=True)
+    assert form is not None
+    assert form.password is not None
+    assert form.password.ref == "e2"
+
+
+def test_five_concrete_form_fixes() -> None:
+    """Regression coverage for submit noisy-label, Kiteworks password, terms checkbox, auth-only URL, missing id."""
+    from rotato.classify import element_kind, find_login_terms_checkbox
+
+    # 1. Submit <input type="submit" value="Login"> with noisy surrounding label "Password Forgot?"
+    snap_mgd = PageSnapshot(
+        url="https://passport.example/login/",
+        title="Passport",
+        headings=("Sign in",),
+        alerts=(),
+        elements=(
+            _el("e7", "input", "text", name="email", label="email address", form=0),
+            _el("e9", "input", "password", name="password", label="password", form=0),
+            _el("e10", "input", "submit", label="Password Forgot?", text="Login", form=0),
+        ),
+    )
+    form_mgd = find_login_form(snap_mgd)
+    assert form_mgd is not None and form_mgd.submit is not None and form_mgd.submit.ref == "e10"
+
+    # 2. Kiteworks-style <input type="text" name="fake-password-element" aria-label="Input password">
+    assert (
+        element_kind({"tag": "input", "input_type": "text", "name": "fake-password-element", "label": "Input password"})
+        == "password"
+    )
+    snap_kw = PageSnapshot(
+        url="https://files.example/login/",
+        title="File Transfer",
+        headings=(),
+        alerts=(),
+        elements=(
+            _el("e4", "input", "text", name="fake-password-element", label="Input password", kind="password"),
+            _el("e5", "button", "button", text="Sign in"),
+        ),
+    )
+    form_kw = find_login_form(snap_kw, expect_password_step=True)
+    assert form_kw is not None and form_kw.password is not None and form_kw.password.ref == "e4"
+
+    # 3. Terms & Conditions checkbox on login page
+    snap_terms = PageSnapshot(
+        url="https://auth.example/u/login/identifier",
+        title="Log in",
+        headings=(),
+        alerts=("You must agree to the Terms & Conditions and Privacy Policy",),
+        elements=(
+            _el("e3", "input", "email", name="username", label="Email address", form=0),
+            _el("e4", "button", "submit", text="Continue", form=0),
+            _el("e6", "input", "checkbox", label="I agree to Terms & Conditions and acknowledge the Privacy Policy"),
+        ),
+    )
+    cb = find_login_terms_checkbox(snap_terms)
+    assert cb is not None and cb.ref == "e6"
+
+    # 4. Never ACCEPTED_WEAK while still on an auth-only URL like signin.example/password
+    class _StaticSession:
+        def __init__(self, snap: PageSnapshot) -> None:
+            self._snap = snap
+
+        def snapshot(self, _box: Any = None) -> PageSnapshot:
+            return self._snap
+
+        def settle(self, _ms: int = 0) -> None:
+            return None
+
+        def wait(self, _ms: int = 0) -> None:
+            return None
+
+    box = SecretBox()
+    box.register(SecretHandle.CURRENT_PASSWORD, OLD)
+    snap_ollama = PageSnapshot(
+        url="https://signin.example/password?session=abc",
+        title="Sign in",
+        headings=(),
+        alerts=(),
+        elements=(_el("e1", "button", "button", text="Change method"),),
+        http_status=200,
+    )
+    f_ollama = SiteFlows(
+        session=_StaticSession(snap_ollama),  # type: ignore[arg-type]
+        target=_target("iolla", "signin.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.05),
+        record=lambda *_a, **_kw: None,
+    )
+    res_ollama = f_ollama._await_login_result(Phase.LOGIN, snap_ollama.url, (), (), False, None)
+    assert res_ollama.outcome is LoginOutcome.UNKNOWN
+
+    # 5. Direct step-2 password page with hidden username returning "Username is required" -> NOT_FOUND
+    snap_ergo = PageSnapshot(
+        url="https://account.example/Account/Login",
+        title="Login",
+        headings=(),
+        alerts=("Username is required",),
+        elements=(
+            _el("e2", "input", "password", name="Password", placeholder="Password", form=0),
+            _el("e3", "button", "", text="Login", form=0),
+        ),
+        text_lines=("Username is required",),
+        http_status=200,
+    )
+    f_ergo = SiteFlows(
+        session=_StaticSession(snap_ergo),  # type: ignore[arg-type]
+        target=_target("iergo", "account.example"),
+        secret_box=box,
+        policy=RunPolicy(login_result_timeout_s=0.05),
+        record=lambda *_a, **_kw: None,
+    )
+    res_ergo = f_ergo._await_login_result(Phase.LOGIN, snap_ergo.url, (), (), False, None, expect_password_step=False)
+    assert res_ergo.outcome is LoginOutcome.NOT_FOUND

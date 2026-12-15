@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -106,6 +107,47 @@ MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
 CC_SECOND_LEVEL_LABELS: frozenset[str] = frozenset(
     {"com", "co", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "asn", "id", "mil", "gob", "nom"}
 )
+# Multi-tenant social / generic IdP domains that must never be auto-saved onto an unrelated site's vault item.
+SHARED_IDENTITY_DOMAINS: frozenset[str] = frozenset(
+    {
+        "google.com",
+        "apple.com",
+        "microsoft.com",
+        "microsoftonline.com",
+        "live.com",
+        "facebook.com",
+        "meta.com",
+        "twitter.com",
+        "x.com",
+        "github.com",
+        "linkedin.com",
+        "amazoncognito.com",
+        "auth0.com",
+        "okta.com",
+        "oktapreview.com",
+        "onelogin.com",
+        "b2clogin.com",
+        "duosecurity.com",
+        "pingidentity.com",
+        "cloudflareaccess.com",
+    }
+)
+
+
+def is_safe_redirect_domain_update(
+    url: str,
+    *,
+    extra_denied_domains: Iterable[str] = (),
+) -> ScopeDecision:
+    """Return allowed=True only when a pre-login HTTPS redirect points to a safe brand/companion domain."""
+    decision = evaluate_url_scope(url, extra_denied_domains=extra_denied_domains, require_https=True)
+    if not decision.allowed:
+        return decision
+    dom = decision.registrable_domain
+    host = decision.host
+    if dom in SHARED_IDENTITY_DOMAINS or any(host == s or host.endswith(f".{s}") for s in SHARED_IDENTITY_DOMAINS):
+        return ScopeDecision(False, f"shared_identity_provider:{dom}", host, dom)
+    return decision
 
 
 @dataclass(frozen=True)
