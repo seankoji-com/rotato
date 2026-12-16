@@ -77,6 +77,27 @@ class VaultRecord:
 
 
 @dataclass(frozen=True)
+class AuditLogin:
+    """Evidence collected before rotation eligibility filters. No credential values."""
+
+    vault_id: str
+    item_id: str
+    protection: str
+    findings: tuple[str, ...]
+    staged: bool
+    rotated: bool
+    has_password: bool
+    in_scope: bool
+    reuse_count: int
+    reuse_group: int | None = None
+    possible_duplicate: bool = False
+    short_password: bool = False
+    manual_item: bool = False
+    item_version: int | None = None
+    registrable_domain: str = ""
+
+
+@dataclass(frozen=True)
 class DiscoverySummary:
     """Secret-free result of scanning vault logins for rotation candidates."""
 
@@ -85,6 +106,7 @@ class DiscoverySummary:
     skipped_out_of_scope: int
     skipped_has_mfa: int
     targets: tuple[AccountTarget, ...]
+    audit: tuple[AuditLogin, ...] = ()
 
 
 @runtime_checkable
@@ -139,10 +161,6 @@ class VaultAdapter(Protocol):
 
     def promote_staged_totp(self, item_id: str, vault_id: str, otpauth_uri: str) -> None:
         """Promote a proven TOTP setup URI to a native OTP field and remove the staged copy last."""
-        ...
-
-    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
-        """Append a redirected HTTPS website URL to an item without removing existing URLs."""
         ...
 
     def archive_item(self, item_id: str, vault_id: str) -> None:

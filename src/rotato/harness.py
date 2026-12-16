@@ -47,7 +47,7 @@ from rotato.models import (
     SecretHandle,
 )
 from rotato.redaction import SecretBox, SecretLeakError
-from rotato.scope import evaluate_url_scope, is_safe_redirect_domain_update
+from rotato.scope import evaluate_url_scope
 from rotato.state import StateStore, parse_state
 from rotato.totp import TotpConfig, parse_otpauth_uri
 from rotato.vault import MIN_PASSWORD_LENGTH, VaultAdapter, VaultError, generate_strong_password
@@ -667,7 +667,13 @@ class UpliftHarness:
         if live_urls is not None:
             if not live_urls:
                 return self._finish(ctx, AccountState.SKIPPED_OUT_OF_SCOPE, "no_live_urls_in_vault")
-            live_scope = evaluate_url_scope(live_urls[0], extra_denied_domains=self.policy.extra_denied_domains)
+            live_scope = evaluate_url_scope(
+                live_urls[0],
+                extra_denied_domains=self.policy.extra_denied_domains,
+                require_https=target.require_unprotected_tag or target.review_protection,
+            )
+            if (target.require_unprotected_tag or target.review_protection) and live_scope.host != target.primary_host:
+                return self._finish(ctx, AccountState.SKIPPED_OUT_OF_SCOPE, "audit_host_changed")
             if not live_scope.allowed:
                 return self._finish(ctx, AccountState.SKIPPED_OUT_OF_SCOPE, live_scope.reason)
             target = replace(
@@ -727,9 +733,26 @@ class UpliftHarness:
                 "already_rotated_staged_totp_cleared_in_vault",
                 totp_pending=False,
             )
+        if creds.external_mfa and not unfinished:
+            return self._finish(ctx, AccountState.SKIPPED_HAS_MFA, "external_mfa_in_vault")
         if (creds.existing_totp_uri or creds.has_passkey) and not unfinished:
             return self._finish(ctx, AccountState.SKIPPED_HAS_MFA, "existing_totp_or_passkey_in_vault")
+        if target.require_unprotected_tag and not creds.confirmed_unprotected and not unfinished:
+            return self._finish(ctx, AccountState.SKIPPED_OUT_OF_SCOPE, "protection_confirmation_removed")
+        if (
+            (target.require_unprotected_tag or target.review_protection)
+            and not unfinished
+            and (
+                live_urls is None
+                or already_rotated
+                or not creds.current_password
+                or target.audit_version != creds.item_version
+            )
+        ):
+            return AccountResult(target.item_id, AccountState.PENDING, "audit_changed_rescan_required")
 
+        if target.review_protection and self.policy.reviewed_item_id != target.item_id:
+            return AccountResult(target.item_id, AccountState.PENDING, "verify_protection_before_pilot")
         if self.policy.dry_run:
             ctx.record("DRY_RUN", "preflight", "ok", f"eligible domain={scope.registrable_domain}")
             return AccountResult(target.item_id, AccountState.PENDING, "dry_run_eligible")
@@ -800,29 +823,7 @@ class UpliftHarness:
                 login = flows.login(SecretHandle.CURRENT_PASSWORD)
             ctx.record(Phase.LOGIN.value, "login_result", login.outcome.value, login.reason)
             if not login.accepted:
-                if (
-                    login.outcome is LoginOutcome.OFF_DOMAIN
-                    and not login.submitted
-                    and login.redirect_url
-                    and hasattr(self.vault, "add_website_url")
-                ):
-                    redir = is_safe_redirect_domain_update(
-                        login.redirect_url, extra_denied_domains=self.policy.extra_denied_domains
-                    )
-                    if redir.allowed and redir.host and redir.registrable_domain:
-                        new_origin = f"https://{redir.host}/"
-                        try:
-                            self.vault.add_website_url(target.item_id, target.vault_id, new_origin)
-                            ctx.record(
-                                Phase.LOGIN.value,
-                                "domain_updated",
-                                "ok",
-                                f"{target.registrable_domain}->{redir.registrable_domain}",
-                            )
-                            detail = f"domain_updated:{target.registrable_domain}->{redir.registrable_domain}"
-                            return self._finish(ctx, AccountState.DOMAIN_UPDATED, f"{detail} ({new_origin})")
-                        except Exception as exc:  # noqa: BLE001 - fall back to SKIPPED_OFF_DOMAIN if vault write fails
-                            ctx.record(Phase.LOGIN.value, "domain_updated", "error", str(exc)[:160])
+                # A redirect cannot establish ownership or expand the vault's autofill scope.
                 if login.outcome is LoginOutcome.UNREACHABLE and not self.network_check():
                     raise NetworkDown("this machine cannot reach the internet")
                 return self._finish(ctx, LOGIN_FAILURE_STATES[login.outcome], f"login:{login.reason}")

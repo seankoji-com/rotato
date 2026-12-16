@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Rotato — Deterministic 1Password rotation and TOTP enrollment</title>
+    <title>Rotato — Watchtower remediation and 1Password rotation</title>
     <meta
       name="description"
-      content="Zero-lockout credential rotation and RFC 6238 TOTP enrollment for 1Password Desktop, with clean-context Chromium verification, blind LLM boundaries, and a Charm v2 Go TUI."
+      content="Prioritise 1Password Watchtower findings, review MFA coverage and rotate passwords on accounts without MFA or passkeys."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -39,10 +39,10 @@
       <section class="hero">
         <div class="wrap hero-grid">
           <div>
-            <h1>Rotate reused 1Password logins without risking a lockout.</h1>
+            <h1>Act on Watchtower findings and rotate unprotected passwords.</h1>
             <p class="hero-lead">
-              Rotato updates weak or reused passwords and enrolls RFC 6238 authenticator apps in
-              Playwright Chromium using 1Password DesktopAuth IPC. Every new password is staged in
+              See Watchtower totals on Mac alongside local checks. Review MFA and passkeys,
+              then rotate confirmed password-only logins, including unique ones. Each new password is staged in
               1Password before a keystroke lands, and promoted only after a clean, cookie-free
               session proves it signs in.
             </p>
@@ -884,8 +884,8 @@ make tui</pre>
               <p>Runs all 18 real-Chromium offline safety scenarios with zero network or vault access.</p>
             </div>
             <div class="cmd-item">
-              <code>rotato discover --reused-only</code>
-              <p>Scans 1Password strictly in RAM and writes a secret-free manifest to <code>~/.local/state/rotato/</code>.</p>
+              <code>rotato watchtower</code>
+              <p>Writes a private action list without tagging. Use <code>--desktop --summary-only</code> on Mac for aggregate counts.</p>
             </div>
             <div class="cmd-item">
               <code>rotato run --item-id &lt;ID&gt; --headed</code>

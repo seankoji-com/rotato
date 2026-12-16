@@ -1,4 +1,4 @@
-"""Rotato: deterministic, zero-lockout credential rotation and TOTP enrollment harness."""
+"""Rotato: Watchtower remediation, supervised password rotation and TOTP enrollment."""
 
 from __future__ import annotations
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -987,6 +987,46 @@ def test_scope_and_existing_mfa_are_settled_without_a_browser(tmp_path: Path) ->
     try:
         assert [r.state for r in batch.results] == [AccountState.SKIPPED_OUT_OF_SCOPE, AccountState.SKIPPED_HAS_MFA]
         assert all(site.submissions == [] for site in sites.values())
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("changed", ["removed", "external", "passkey", "host", "version"])
+def test_watchtower_rechecks_before_browser(tmp_path: Path, changed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = FakeSite()
+    sites = {"shop.example": site}
+    vault = InMemoryVault({"item-0": {"username": "pat", "password": OLD}})
+    creds = replace(
+        vault.read_account_credentials("item-0", "v1"),
+        external_mfa=changed == "external",
+        has_passkey=changed == "passkey",
+        confirmed_unprotected=changed in {"host", "version"},
+        item_version=5 if changed == "version" else 4,
+        urls=("https://other.example" if changed == "host" else "https://shop.example",),
+    )
+    monkeypatch.setattr(vault, "read_account_credentials", lambda *_: creds)
+    target = replace(_target("item-0", "shop.example"), require_unprotected_tag=True, audit_version=4)
+    store = StateStore(tmp_path)
+    try:
+        harness = UpliftHarness(
+            vault=vault,
+            state=store,
+            llm=FakeModel(),
+            browser_factory=FakeFactory(sites),
+            policy=RunPolicy(),
+            flows_factory=FakeFlows,
+            network_check=lambda: True,
+        )
+        result = harness.run_batch([target]).results[0]
+        if changed == "version":
+            assert result.state == AccountState.PENDING and result.reason == "audit_changed_rescan_required"
+        else:
+            assert result.state == (
+                AccountState.SKIPPED_HAS_MFA
+                if changed in {"external", "passkey"}
+                else AccountState.SKIPPED_OUT_OF_SCOPE
+            )
+        assert not site.submissions and not vault.ops
     finally:
         store.close()
 
@@ -2745,8 +2785,8 @@ def test_hitrate_single_field_settings_password_and_otp_submit_avoid() -> None:
     assert picked is not None and picked.ref == "e4"
 
 
-def test_domain_updated_on_safe_https_redirect_and_refuses_shared_idp(tmp_path: Path) -> None:
-    """Safe HTTPS redirects append the URL and finish DOMAIN_UPDATED; shared IdPs stay SKIPPED_OFF_DOMAIN."""
+def test_redirect_never_expands_vault_scope(tmp_path: Path) -> None:
+    """Neither HTTPS nor a shared IdP establishes permission to change the vault."""
     from rotato.scope import is_safe_redirect_domain_update
 
     assert is_safe_redirect_domain_update("https://www.byda.com.au/login").allowed
@@ -2814,17 +2854,8 @@ def test_domain_updated_on_safe_https_redirect_and_refuses_shared_idp(tmp_path: 
             network_check=lambda: True,
         )
         batch = harness.run_batch(targets)
-        assert batch.results[0].state == AccountState.DOMAIN_UPDATED
-        # Exact-membership checks. The expected URLs are bound to variables first:
-        # CodeQL's py/incomplete-url-substring-sanitization fires on a URL-shaped
-        # string literal placed directly in an ``in`` comparison, even when the other
-        # operand is a list (it does no type inference). A variable on the left is a
-        # plain membership test, which is what this asserts.
-        saved_urls = op.items["item-0"]["urls"]
-        new_brand_url = "https://login.newbrand.example/"
-        old_brand_url = "https://oldbrand.example/"
-        assert new_brand_url in saved_urls
-        assert old_brand_url in saved_urls
+        assert batch.results[0].state == AccountState.SKIPPED_OFF_DOMAIN
+        assert op.items["item-0"]["urls"] == ["https://oldbrand.example/"]
         # Generic shared IdP redirect MUST NOT touch vault URLs and stays SKIPPED_OFF_DOMAIN
         assert batch.results[1].state == AccountState.SKIPPED_OFF_DOMAIN
         assert op.items["item-1"]["urls"] == ["https://ssoonly.example/"]
@@ -3225,6 +3256,14 @@ def test_five_concrete_form_fixes() -> None:
     res_ergo = f_ergo._await_login_result(Phase.LOGIN, snap_ergo.url, (), (), False, None, expect_password_step=False)
     assert res_ergo.outcome is LoginOutcome.NOT_FOUND
 
+    # 6. Dedicated /recaptcha or /captcha URL paths classify as CAPTCHA even before iframes render
+    assert (
+        detect_captcha("https://social.example/auth_platform/recaptcha/", "Social", "", (), element_count=0)
+        == "recaptcha"
+    )
+    assert detect_captcha("https://social.example/login/captcha", "Social", "", (), element_count=0) == "captcha"
+    assert detect_captcha("https://social.example/login", "Login", "", (), element_count=5) is None
+
 
 def test_pr4_review_fixes_unrelated_passwords_max_len_parking_domain_recheck_and_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -3422,7 +3461,7 @@ def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeyp
     assert [t.item_id for t in summary.targets] == ["has-pw"]
     assert summary.skipped_out_of_scope == 1
 
-    # 5. _extract_urls promotes safe updated-redirect URLs ahead of legacy URLs (ignoring parked ones).
+    # Historical auto-added URLs must never expand scope, even on ordinary HTTPS sites.
     old_url = "https://old.example/"
     item_redir = _SdkItem(
         id="u1",
@@ -3436,8 +3475,7 @@ def test_discover_skips_empty_password_and_immediate_off_domain_redirect(monkeyp
         fields=[],
     )
     extracted = OnePasswordAdapter._extract_urls(item_redir)
-    assert extracted[0] == "https://newbrand.example/"
-    assert old_url in extracted
+    assert extracted == [old_url]
 
 
 def test_playwriter_cdp_tab_isolation_clean_verify_and_no_403_pause() -> None:

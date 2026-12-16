@@ -1,4 +1,4 @@
-"""Operator CLI for Rotato — deterministic, zero-lockout credential rotation."""
+"""Operator CLI for Watchtower remediation and supervised credential rotation."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ import shutil
 import signal
 import stat
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
-from rotato import __version__
+from rotato import __version__, desktop, watchtower
 from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url, redact_cdp_url
 from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
@@ -85,8 +86,20 @@ def _load_manifest(path: Path) -> list[AccountTarget]:
 
 
 def _save_manifest(path: Path, summary_dict: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(summary_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _save_private(path, json.dumps(summary_dict, indent=2, sort_keys=True))
+
+
+def _save_private(path: Path, content: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(content)
+            f.write("\n")
+            f.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def _select(args: argparse.Namespace) -> list[AccountTarget] | None:
@@ -365,6 +378,132 @@ def cmd_vaults(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         vault.close()
 
 
+def cmd_watchtower(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    if args.vulnerable_only is not None and (args.vault or args.findings):
+        raise ValueError("Use the complete desktop collection without --vault or --findings")
+    if args.summary_only and (args.output or args.manifest or args.include_domains):
+        raise ValueError("Summary-only mode cannot write reports or manifests")
+    if args.desktop and args.vault:
+        raise ValueError("Desktop counts refer to the current collection. Omit --vault or --desktop.")
+    directory = Path(args.state_dir).expanduser()
+    default_name = "vulnerable.json" if args.vulnerable_only is not None else "watchtower.json"
+    report = Path(args.output).expanduser() if args.output else directory / default_name
+    if args.links_only and (
+        args.vulnerable_only is None
+        or args.manifest
+        or args.summary_only
+        or args.include_domains
+        or report.suffix.lower() != ".html"
+    ):
+        raise ValueError("Use --links-only with --vulnerable-only COUNT and --output PATH.html only")
+    manifest = Path(args.manifest).expanduser() if args.manifest else None
+    source = Path(args.findings).expanduser() if args.findings else None
+    paths = [p.resolve() for p in (report, manifest, source) if p is not None]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Use distinct paths for findings, report and rotation manifest")
+    for output in (report, manifest):
+        if output and output.name in {
+            "state.sqlite3",
+            "state.sqlite3-wal",
+            "state.sqlite3-shm",
+            ".run.lock",
+            "audit.jsonl",
+            "progress.json",
+        }:
+            raise ValueError("Choose an output path outside Rotato's internal state files")
+    try:
+        supplied = watchtower.load_findings(source) if source else {}
+    except (ValueError, OSError) as exc:
+        raise ValueError("Invalid findings file. Supply vault_id, item_id and recognised findings only.") from exc
+    refs = desktop.vulnerable_items(args.vulnerable_only) if args.vulnerable_only is not None else {}
+    if args.links_only:
+        rows = [
+            {
+                "open_item": watchtower.item_link(account, vid, iid),
+                "actions": ["review_login"],
+                "reuse_count": 0,
+                "state": "PENDING",
+                "findings": ["vulnerable"],
+            }
+            for (vid, iid), account in refs.items()
+        ]
+        _save_private(report, watchtower.private_page({"items": rows}))
+        _emit_result(
+            {
+                "command": "watchtower",
+                "ok": True,
+                "counts": {"native_vulnerable": len(rows), "vaults": len({v for v, _ in refs})},
+                "summary": f"{len(rows)} desktop links. No SDK verification or rotation manifest.",
+            }
+        )
+        return EXIT_OK
+    if refs:
+        supplied = {key: {"vulnerable"} for key in refs}
+    native = {} if refs or args.vault or args.no_desktop else desktop.dashboard(args.desktop)
+    if args.desktop and not native:
+        raise ValueError("Open Watchtower in unlocked 1Password for Mac. Check Accessibility and Swift availability.")
+    vault = _build_vault(args, cfg, dry_run=True)
+    try:
+        summary = vault.discover_reused_logins(
+            vaults=tuple(args.vault or ()),
+            extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+            include_all_in_scope=True,
+        )
+        scanned = summary.total_logins_scanned
+        if refs:
+            summary = watchtower.vulnerable_scope(summary, refs, vault)
+    finally:
+        vault.close()
+    if not summary.total_logins_scanned:
+        raise ValueError("No active Logins scanned. Check vault access and selection.")
+    result, ready = watchtower.plan(summary, supplied, watchtower.read_states(directory))
+    counts = result["summary"]
+    if refs:
+        counts.update(
+            native_vulnerable=len(refs),
+            active_logins_scanned=scanned,
+            matched_vaults=len({key[0] for key in refs}),
+            matched_logins=sum(not i.manual_item for i in summary.audit),
+        )
+        for row in result["items"]:
+            vid, iid = row["vault_id"], row["item_id"]
+            row["open_item"] = watchtower.item_link(refs[vid, iid], vid, iid)
+    counts["desktop_current_collection"] = native or None
+    if args.include_domains:
+        domains = {(i.vault_id, i.item_id): i.registrable_domain for i in summary.audit}
+        for row in result["items"]:
+            row["domain"] = domains[row["vault_id"], row["item_id"]]
+    if not args.summary_only:
+        if refs and report.suffix.lower() == ".html":
+            _save_private(report, watchtower.private_page(result))
+        else:
+            _save_manifest(report, result)
+    if manifest:
+        _save_manifest(
+            manifest,
+            {
+                "total_logins_scanned": summary.total_logins_scanned,
+                "reused_across_hosts_count": summary.reused_across_hosts_count,
+                "skipped_out_of_scope": summary.skipped_out_of_scope,
+                "skipped_has_mfa": summary.skipped_has_mfa,
+                "eligible_target_count": len(ready),
+                "targets": [t.to_dict() for t in ready],
+            },
+        )
+    print(json.dumps(counts if args.summary_only else {"report": str(report), **counts}, indent=2))
+    _emit_result(
+        {
+            "command": "watchtower",
+            "ok": True,
+            "counts": counts,
+            "summary": f"{counts['actionable']} items to review. {len(ready)} candidates, "
+            f"{counts['requires_review']} need protection checks. "
+            + ("Verified desktop list." if refs else "Desktop counts included." if native else "Local checks only."),
+        }
+    )
+    return EXIT_OK
+
+
 def cmd_discover(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     vault = _build_vault(args, cfg)
     state_dir = Path(args.state_dir).expanduser()
@@ -451,6 +590,10 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     targets = _select(args)
     if targets is None:
         return EXIT_USAGE
+    if args.confirm_password_only and (not args.item_id or len(targets) != 1):
+        raise ValueError("Confirmation requires a single --item-id")
+    if not args.dry_run and any(t.review_protection for t in targets) and not args.confirm_password_only:
+        raise ValueError("Check for MFA and passkeys first. Use --item-id and --confirm-password-only for one login.")
 
     cdp_url = getattr(args, "cdp_url", None) or (
         PLAYWRITER_DEFAULT_CDP_URL if getattr(args, "playwriter", False) else None
@@ -476,6 +619,7 @@ def cmd_run(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         archive_non_functional=args.archive_non_functional,
         password_length=args.password_length,
         dry_run=args.dry_run,
+        reviewed_item_id=args.item_id if args.confirm_password_only else None,
         headless=not args.headed,
         headed_fallback_on_bot_wall=bool(getattr(args, "headed_fallback", False)) and not args.no_headed_fallback,
         pause_on_captcha=args.pause_on_captcha,
@@ -807,9 +951,7 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     active = cfg or load_config()
     parser = argparse.ArgumentParser(
         prog="rotato",
-        description=(
-            f"Rotato v{__version__} (engine v{ENGINE_VERSION}): deterministic, zero-lockout credential rotation."
-        ),
+        description=(f"Rotato v{__version__} (engine v{ENGINE_VERSION}): Watchtower triage and supervised rotation."),
     )
     parser.add_argument("--version", action="version", version=f"rotato {__version__} (engine v{ENGINE_VERSION})")
     parser.add_argument(
@@ -930,6 +1072,36 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     p_vaults = sub.add_parser("vaults", help="List accessible vaults (JSON)")
     p_vaults.set_defaults(func=cmd_vaults)
 
+    audit = sub.add_parser(
+        "watchtower",
+        help="Plan Watchtower follow-up and confirmed password-only rotations",
+        description="Read active Logins and local Watchtower findings. No browser, vault writes or site requests.",
+    )
+    audit.add_argument("--vault", action="append", help="Limit to these vault names or IDs (repeatable)")
+    audit.add_argument("--deny-domain", action="append", help="Additional domain suffix to exclude")
+    audit.add_argument("--findings", help="Local JSON list of vault_id, item_id and findings from Watchtower")
+    audit.add_argument("--output", help="Private action queue (default: STATE_DIR/watchtower.json)")
+    audit.add_argument("--include-domains", action="store_true", help="Add registrable domains to the private queue")
+    mode = audit.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--vulnerable-only",
+        type=int,
+        metavar="COUNT",
+        help="Read the open macOS Vulnerable passwords list and require COUNT unique active records",
+    )
+    mode.add_argument(
+        "--desktop", action="store_true", help="Open macOS Watchtower and require current collection counts"
+    )
+    mode.add_argument("--no-desktop", action="store_true", help="Skip desktop dashboard counts")
+    audit.add_argument("--summary-only", action="store_true", help="Aggregate counts only. Do not write any files")
+    audit.add_argument(
+        "--links-only",
+        action="store_true",
+        help="Write only private HTML links from the open vulnerable list, without SDK access",
+    )
+    audit.add_argument("--manifest", help="Write candidates for review, including untagged logins")
+    audit.set_defaults(func=cmd_watchtower)
+
     p_disc = sub.add_parser("discover", help="Scan vault Login items and write a secret-free target manifest")
     p_disc.add_argument("--manifest", default=manifest_default, help="Output path for the secret-free manifest")
     p_disc.add_argument("--vault", action="append", help="Limit discovery to specific vault name(s)/ID(s)")
@@ -942,6 +1114,9 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run supervised rotation against a manifest")
     p_run.add_argument("--manifest", default=manifest_default, help="Target manifest path")
     p_run.add_argument("--item-id", default=None, help="Run a single vault item_id (pilot mode)")
+    p_run.add_argument(
+        "--confirm-password-only", action="store_true", help="Confirm this one login has no MFA or passkey"
+    )
     p_run.add_argument("--limit", type=int, default=None, help="Max accounts to work on in this run")
     p_run.add_argument("--dry-run", action="store_true", help="Check scope and MFA filters only; change nothing")
     p_run.add_argument(
