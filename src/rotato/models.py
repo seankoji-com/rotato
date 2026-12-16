@@ -194,6 +194,9 @@ class AccountTarget:
     has_passkey: bool = False
     reuse_cluster_id: str = ""
     reuse_host_count: int = 0
+    require_unprotected_tag: bool = False
+    review_protection: bool = False
+    audit_version: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,6 +212,9 @@ class AccountTarget:
             "has_passkey": self.has_passkey,
             "reuse_cluster_id": self.reuse_cluster_id,
             "reuse_host_count": self.reuse_host_count,
+            "require_unprotected_tag": self.require_unprotected_tag,
+            "review_protection": self.review_protection,
+            "audit_version": self.audit_version,
         }
 
     @classmethod
@@ -226,6 +232,9 @@ class AccountTarget:
             has_passkey=bool(data.get("has_passkey", False)),
             reuse_cluster_id=str(data.get("reuse_cluster_id", "")),
             reuse_host_count=int(data.get("reuse_host_count", 0)),
+            require_unprotected_tag=bool(data.get("require_unprotected_tag", False)),
+            review_protection=bool(data.get("review_protection", False)),
+            audit_version=data.get("audit_version"),
         )
 
 
@@ -244,6 +253,9 @@ class AccountCredentials:
     staged_totp_uri: str | None = None
     urls: tuple[str, ...] | None = None  # live item URLs (None only for test doubles that omit them)
     already_rotated: bool = False  # the vault carries this harness's own "rotated" marker
+    external_mfa: bool = False
+    confirmed_unprotected: bool = False
+    item_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -415,6 +427,7 @@ class RunPolicy:
     archive_non_functional: bool = False
     password_length: int = 20
     dry_run: bool = False
+    reviewed_item_id: str | None = None
     headless: bool = True
     headed_fallback_on_bot_wall: bool = False
     pause_on_captcha: bool = False

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rotato"
+  short_description: "Track supervised Watchtower password changes"
+  default_prompt: "Use $rotato to prepare or resume my private Watchtower checklist."

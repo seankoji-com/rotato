@@ -13,14 +13,14 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Coroutine, TypeVar
 
 from rotato.models import AccountCredentials, AccountTarget
 from rotato.redaction import SecretBox
-from rotato.scope import evaluate_url_scope, is_safe_redirect_domain_update
+from rotato.scope import evaluate_url_scope
 from rotato.vault import (
     MIN_PASSWORD_LENGTH,
     PREVIOUS_FIELD_LABEL,
@@ -31,11 +31,13 @@ from rotato.vault import (
     STAGED_FIELD_LABEL,
     STAGED_TOTP_FIELD_LABEL,
     UNUSED_FIELD_LABEL,
+    AuditLogin,
     DiscoverySummary,
     VaultError,
     VaultRecord,
     generate_strong_password,
 )
+from rotato.watchtower import FINDINGS, evidence
 
 OP_TIMEOUT_S = 90
 INTEGRATION_NAME = "Rotato"
@@ -249,14 +251,17 @@ class OnePasswordAdapter:
         overviews = self._bridge.call(lambda client: client.vaults.list())
         return [VaultRecord(vault_id=str(v.id), name=str(v.title)) for v in overviews]
 
-    def list_login_overviews(self, vault_id: str) -> list[Any]:
+    def list_active_overviews(self, vault_id: str) -> list[Any]:
         def _list(client: Any) -> Coroutine[Any, Any, list[Any]]:
             from onepassword import ItemListFilterByState, ItemListFilterByStateInner
 
             filt = ItemListFilterByState(content=ItemListFilterByStateInner(active=True, archived=False))
             return client.items.list(vault_id, filt)
 
-        overviews = self._bridge.call(_list)
+        return list(self._bridge.call(_list))
+
+    def list_login_overviews(self, vault_id: str) -> list[Any]:
+        overviews = self.list_active_overviews(vault_id)
         result: list[Any] = []
         for ov in overviews:
             cat = str(getattr(getattr(ov, "category", ""), "value", getattr(ov, "category", ""))).upper()
@@ -284,37 +289,6 @@ class OnePasswordAdapter:
             return item
         return self._bridge.call(lambda client: client.items.put(item))
 
-    def add_website_url(self, item_id: str, vault_id: str, url: str) -> bool:
-        """Append a redirected HTTPS URL to the item's websites list (preserving existing URLs) with readback."""
-        clean = (url or "").strip()
-        if not clean.startswith("https://"):
-            raise OnePasswordError("Refusing to add non-HTTPS website URL to 1Password item")
-        if self.dry_run:
-            return True
-        item = self.get_item(item_id, vault_id)
-        existing_urls = self._extract_urls(item)
-        norm_new = clean.rstrip("/").lower()
-        if any(u.rstrip("/").lower() == norm_new for u in existing_urls):
-            return False
-        try:
-            from onepassword.types import AutofillBehavior, Website
-        except ImportError as exc:
-            raise OnePasswordError("onepassword-sdk is required to update website URLs") from exc
-        websites = list(getattr(item, "websites", None) or [])
-        websites.append(
-            Website(
-                url=clean,
-                label="updated-redirect",
-                autofillBehavior=AutofillBehavior.ANYWHEREONWEBSITE,
-            )
-        )
-        item.websites = websites
-        self.put_item(item)
-        verify = self.get_item(item_id, vault_id)
-        if not any(u.rstrip("/").lower() == norm_new for u in self._extract_urls(verify)):
-            raise OnePasswordError(f"Website URL update readback check failed for item {item_id}")
-        return True
-
     def archive_item(self, item_id: str, vault_id: str) -> None:
         """Move an item to 1Password's reversible Archive (never permanently deletes)."""
         if self.dry_run:
@@ -337,24 +311,22 @@ class OnePasswordAdapter:
 
     @staticmethod
     def _extract_urls(item: Any) -> list[str]:
-        preferred: list[str] = []
+        # Older versions added redirect destinations without proof of ownership.
         regular: list[str] = []
         for entry in getattr(item, "websites", None) or []:
             url = str(getattr(entry, "url", "") or "").strip()
             if not url:
                 continue
             label = str(getattr(entry, "label", "") or "").strip().lower()
-            if label == "updated-redirect" and is_safe_redirect_domain_update(url).allowed:
-                preferred.append(url)
-            else:
+            if label != "updated-redirect":
                 regular.append(url)
-        return [*preferred, *regular]
+        return regular
 
     @classmethod
     def _detect_mfa_flags(cls, item: Any) -> tuple[bool, bool, str | None]:
         """Return (has_totp, has_passkey, existing_totp_uri)."""
         has_totp = False
-        has_passkey = False
+        has_passkey = bool(getattr(item, "passkeys", None) or getattr(item, "has_passkey", False))
         totp_uri: str | None = None
         for f in cls._fields(item):
             ftype = _field_type_name(f)
@@ -450,6 +422,10 @@ class OnePasswordAdapter:
         if not condition:
             raise OnePasswordError(f"1Password read-back check failed for item {item_id}: {what}")
 
+    @staticmethod
+    def _tags(item: Any) -> set[str]:
+        return {str(tag).strip().casefold() for tag in getattr(item, "tags", None) or ()}
+
     # -- reads & discovery -----------------------------------------------------
 
     def read_account_credentials(self, item_id: str, vault_id: str) -> AccountCredentials:
@@ -468,6 +444,7 @@ class OnePasswordAdapter:
         staged = self._custom_value(item, STAGED_FIELD_LABEL) or None
         staged_totp = self._custom_value(item, STAGED_TOTP_FIELD_LABEL) or None
         has_totp, has_passkey, totp_uri = self._detect_mfa_flags(item)
+        tags = self._tags(item)
         return AccountCredentials(
             urls=tuple(self._extract_urls(item)),
             already_rotated=bool(self._custom_value(item, ROTATED_AT_FIELD_LABEL)),
@@ -478,7 +455,10 @@ class OnePasswordAdapter:
             current_password=password,
             staged_new_password=staged,
             existing_totp_uri=totp_uri or ("otp-field-present" if has_totp else None),
-            has_passkey=has_passkey,
+            has_passkey=has_passkey or "rotato/passkey" in tags,
+            external_mfa="rotato/mfa" in tags,
+            confirmed_unprotected=evidence(tags, has_totp, has_passkey) == "unprotected",
+            item_version=getattr(item, "version", None),
             staged_totp_uri=staged_totp,
         )
 
@@ -496,6 +476,8 @@ class OnePasswordAdapter:
         if vaults:
             wanted = {v.strip().lower() for v in vaults if v.strip()}
             selected_vaults = [v for v in all_vaults if v.vault_id.lower() in wanted or v.name.lower() in wanted]
+            if not wanted or wanted - {s.lower() for v in selected_vaults for s in (v.vault_id, v.name)}:
+                raise OnePasswordError("Requested vault not found. Check the vault name or ID.")
         else:
             selected_vaults = all_vaults
 
@@ -526,7 +508,10 @@ class OnePasswordAdapter:
             else:
                 for start in range(0, len(item_ids), step):
                     chunk = item_ids[start : start + step]
-                    for full_item in self.get_items_batch(vault.vault_id, chunk):
+                    batch = self.get_items_batch(vault.vault_id, chunk)
+                    if Counter(str(getattr(i, "id", "")) for i in batch) != Counter(chunk):
+                        raise OnePasswordError("Incomplete Login batch. Discovery stopped before publishing results.")
+                    for full_item in batch:
                         fetched.append((vault, full_item))
                     done += len(chunk)
                     if progress_cb:
@@ -536,11 +521,14 @@ class OnePasswordAdapter:
 
         for vault, full_item in fetched:
             item_id = str(getattr(full_item, "id", ""))
+            if getattr(full_item, "vault_id", vault.vault_id) != vault.vault_id:
+                raise OnePasswordError("Unexpected vault in Login batch.")
             urls = self._extract_urls(full_item)
             username = self._username_value(full_item)
             email = username if "@" in username else ""
             password = self._password_value(full_item)
             has_totp, has_passkey, _ = self._detect_mfa_flags(full_item)
+            tags = self._tags(full_item)
 
             scrub_box = SecretBox()
             if username:
@@ -583,9 +571,15 @@ class OnePasswordAdapter:
                     "urls": safe_urls_tuple,
                     "primary_url": primary_url,
                     "scope": scope_decision,
-                    "has_totp": has_totp,
-                    "has_passkey": has_passkey,
+                    "protection": evidence(tags, has_totp, has_passkey),
+                    "findings": tuple(f for f in FINDINGS if f"watchtower/{f}" in tags),
+                    "staged": any(
+                        self._custom_value(full_item, label) for label in (STAGED_FIELD_LABEL, STAGED_TOTP_FIELD_LABEL)
+                    ),
+                    "rotated": bool(self._custom_value(full_item, ROTATED_AT_FIELD_LABEL)),
                     "has_password": bool(password),
+                    "short_password": 0 < len(password) < 12,
+                    "item_version": getattr(full_item, "version", None),
                     "pw_cluster": pw_cluster,
                 }
             )
@@ -594,9 +588,32 @@ class OnePasswordAdapter:
         skipped_out_of_scope = 0
         skipped_has_mfa = 0
         targets: list[AccountTarget] = []
+        audit: list[AuditLogin] = []
+        frequencies = Counter(e["pw_cluster"] for e in parsed_items if e["pw_cluster"])
+        groups = {c: n for n, c in enumerate((c for c, size in frequencies.items() if size > 1), 1)}
+        site_counts = Counter((e["pw_cluster"], e["scope"].registrable_domain) for e in parsed_items if e["pw_cluster"])
 
         for entry in parsed_items:
             cluster = entry["pw_cluster"]
+            audit.append(
+                AuditLogin(
+                    vault_id=entry["vault_id"],
+                    item_id=entry["item_id"],
+                    protection=entry["protection"],
+                    findings=entry["findings"]
+                    + (("unsecured",) if entry["primary_url"].lower().startswith("http://") else ()),
+                    staged=entry["staged"],
+                    rotated=entry["rotated"],
+                    has_password=entry["has_password"],
+                    short_password=entry["short_password"],
+                    item_version=entry["item_version"],
+                    registrable_domain=entry["scope"].registrable_domain,
+                    in_scope=entry["scope"].allowed,
+                    reuse_count=frequencies[cluster],
+                    reuse_group=groups.get(cluster),
+                    possible_duplicate=site_counts[cluster, entry["scope"].registrable_domain] > 1,
+                )
+            )
             host_count = len(hash_to_domains.get(cluster, set())) if cluster else 0
             is_reused = host_count >= 2
             if is_reused:
@@ -611,7 +628,7 @@ class OnePasswordAdapter:
             if not entry["has_password"]:
                 skipped_out_of_scope += 1
                 continue
-            if entry["has_totp"] or entry["has_passkey"]:
+            if entry["protection"] in {"mfa", "passkey"}:
                 skipped_has_mfa += 1
                 continue
 
@@ -641,6 +658,7 @@ class OnePasswordAdapter:
             skipped_out_of_scope=skipped_out_of_scope,
             skipped_has_mfa=skipped_has_mfa,
             targets=tuple(targets),
+            audit=tuple(audit),
         )
 
     # -- write-ahead mutations (100% in-memory via items.get / items.put) ------

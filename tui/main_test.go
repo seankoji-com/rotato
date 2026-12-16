@@ -7,6 +7,53 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+func TestWatchtowerStartsScopedScan(t *testing.T) {
+	m := initialModel()
+	m.mode, m.opSignedIn = modeDashboard, true
+	m.targetVaults = []VaultInfo{{ID: "v-test", Name: "Demo"}}
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'w', Text: "w"})
+	scan := updated.(appModel)
+	if cmd == nil || !scan.busy || !strings.Contains(scan.busyLabel, "Watchtower · scanning Demo") {
+		t.Fatalf("expected Watchtower scan of selected vault, got %q", scan.busyLabel)
+	}
+	failed, _ := scan.Update(jobFinishedMsg{name: "Watchtower (Demo)", output: `RESULT {"ok":false}`})
+	after := failed.(appModel)
+	loaded, _ := after.Update(dataLoadedMsg{scanVersion: after.scanVersion, hasMan: true})
+	if loaded.(appModel).hasManifest {
+		t.Fatal("failed audit re-enabled the previous manifest")
+	}
+}
+
+func TestUntaggedPilotRequiresConfirmation(t *testing.T) {
+	m := initialModel()
+	m.mode, m.opSignedIn = modeDashboard, true
+	m.manifest.Targets = []AccountTarget{{ItemID: "demo", ReviewProtection: true, RegistrableDomain: "shop.example"}}
+	m.rebuildTableRows()
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
+	waiting := updated.(appModel)
+	if cmd != nil || waiting.busy || waiting.pendingPilot != "demo" {
+		t.Fatal("pilot must wait for protection confirmation")
+	}
+	cancelled, _ := waiting.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cancelled.(appModel).busy || cancelled.(appModel).pendingPilot != "" {
+		t.Fatal("cancel did not clear the pilot")
+	}
+	started, cmd := waiting.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if cmd == nil || !started.(appModel).busy {
+		t.Fatal("confirmed pilot did not start")
+	}
+}
+
+func TestPickerDefaultsToWatchtower(t *testing.T) {
+	m := initialModel()
+	m.opSignedIn = true
+	m.vaults = []VaultInfo{{ID: "v-test", Name: "Demo"}}
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil || !strings.Contains(updated.(appModel).busyLabel, "Watchtower") {
+		t.Fatal("vault selection should start a Watchtower scan")
+	}
+}
+
 func TestModelRendersWithSampleData(t *testing.T) {
 	m := initialModel()
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})

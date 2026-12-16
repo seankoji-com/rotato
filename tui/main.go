@@ -46,12 +46,13 @@ type vaultsLoadedMsg struct {
 }
 
 type dataLoadedMsg struct {
-	manifest Manifest
-	hasMan   bool
-	status   StatusSummary
-	audit    []AuditEvent
-	liveProg LiveProgress
-	err      error
+	scanVersion uint64
+	manifest    Manifest
+	hasMan      bool
+	status      StatusSummary
+	audit       []AuditEvent
+	liveProg    LiveProgress
+	err         error
 }
 
 type jobFinishedMsg struct {
@@ -92,6 +93,9 @@ type appModel struct {
 	// Data
 	manifest     Manifest
 	hasManifest  bool
+	scanVersion  uint64
+	scanFailed   bool
+	pendingPilot string
 	status       StatusSummary
 	auditEvents  []AuditEvent
 	filteredIdx  []int
@@ -107,10 +111,10 @@ type appModel struct {
 	filterInput textinput.Model
 
 	// Charm components
-	tbl      table.Model
-	vp       viewport.Model
-	spin     spinner.Model
-	prog     progress.Model
+	tbl  table.Model
+	vp   viewport.Model
+	spin spinner.Model
+	prog progress.Model
 }
 
 func initialModel() appModel {
@@ -206,11 +210,12 @@ func (m appModel) loadDataCmd() tea.Cmd {
 		aud := m.backend.LoadRecentAudit(80)
 		lp := m.backend.LoadLiveProgress()
 		return dataLoadedMsg{
-			manifest: man,
-			hasMan:   hasMan,
-			status:   st,
-			audit:    aud,
-			liveProg: lp,
+			scanVersion: m.scanVersion,
+			manifest:    man,
+			hasMan:      hasMan,
+			status:      st,
+			audit:       aud,
+			liveProg:    lp,
 		}
 	}
 }
@@ -297,11 +302,9 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case dataLoadedMsg:
-		if !m.busy {
+		if !m.busy && !m.scanFailed && msg.scanVersion == m.scanVersion {
 			m.hasManifest = msg.hasMan
-			if msg.hasMan {
-				m.manifest = msg.manifest
-			}
+			m.manifest = msg.manifest
 		}
 		m.status = msg.status
 		m.auditEvents = msg.audit
@@ -317,6 +320,11 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.busyLabel = ""
 		m.lastOutput = strings.TrimSpace(msg.output)
+		if strings.HasPrefix(msg.name, "Watchtower (") || strings.HasPrefix(msg.name, "Discover (") {
+			res, ok := parseCLIResult(m.lastOutput)
+			m.scanFailed = msg.err != nil || !ok || !res.OK
+			m.scanVersion++
+		}
 		if res, ok := parseCLIResult(m.lastOutput); ok && res.Summary != "" {
 			m.bannerIsErr = !res.OK
 			m.bannerText = res.Summary
@@ -330,6 +338,14 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.loadDataCmd()
 
 	case tea.KeyPressMsg:
+		confirmed := ""
+		if m.pendingPilot != "" {
+			if msg.String() == "y" {
+				confirmed = m.pendingPilot
+			}
+			m.pendingPilot = ""
+			m.bannerText = "Pilot cancelled."
+		}
 		if m.showHelp {
 			switch msg.String() {
 			case "?", "esc", "enter", "q":
@@ -423,14 +439,15 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
-		case "d":
+		case "d", "w":
 			if m.busy {
 				return m, nil
 			}
 			if !m.opSignedIn {
 				return m, m.execOpSigninCmd()
 			}
-			return m, m.startDiscoverCmd()
+			cmd := m.startScanCmd(msg.String() == "w")
+			return m, cmd
 
 		case "t":
 			if m.busy || !m.hasManifest {
@@ -510,7 +527,10 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				pollTickCmd(),
 			)
 
-		case "r":
+		case "r", "y":
+			if msg.String() == "y" && confirmed == "" {
+				return m, nil
+			}
 			if m.busy {
 				return m, nil
 			}
@@ -523,10 +543,18 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.bannerIsErr = true
 				return m, nil
 			}
-			args := []string{
-				"run",
-				"--manifest", m.backend.Manifest,
-				"--item-id", sel.ItemID,
+			if confirmed != "" && confirmed != sel.ItemID {
+				return m, nil
+			}
+			if sel.ReviewProtection && confirmed == "" {
+				m.pendingPilot = sel.ItemID
+				m.bannerText = fmt.Sprintf("%s · No MFA or passkey? y to confirm and start pilot, Esc to cancel.", sel.RegistrableDomain)
+				m.bannerIsErr = false
+				return m, nil
+			}
+			args := []string{"run", "--manifest", m.backend.Manifest, "--item-id", sel.ItemID}
+			if sel.ReviewProtection {
+				args = append(args, "--confirm-password-only")
 			}
 			if m.noLLM {
 				args = append(args, "--no-llm")
@@ -593,8 +621,16 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-func (m *appModel) startDiscoverCmd() tea.Cmd {
-	args := []string{"discover", "--manifest", m.backend.Manifest}
+func (m *appModel) startScanCmd(watchtower bool) tea.Cmd {
+	// Discard late poll results and keep the old manifest disabled if a scan fails.
+	m.scanVersion++
+	m.manifest, m.hasManifest = Manifest{}, false
+	m.rebuildTableRows()
+	command, label := "discover", "Discover"
+	if watchtower {
+		command, label = "watchtower", "Watchtower"
+	}
+	args := []string{command, "--manifest", m.backend.Manifest}
 	names := make([]string, 0, len(m.targetVaults))
 	for _, v := range m.targetVaults {
 		args = append(args, "--vault", v.ID)
@@ -605,11 +641,11 @@ func (m *appModel) startDiscoverCmd() tea.Cmd {
 		scopeLabel = strings.Join(names, ", ")
 	}
 	m.busy = true
-	m.busyLabel = fmt.Sprintf("Discovering reused logins in %s...", scopeLabel)
+	m.busyLabel = fmt.Sprintf("%s · scanning %s...", label, scopeLabel)
 	m.bannerText = m.busyLabel
 	m.bannerIsErr = false
 	return tea.Batch(
-		m.runJobCmd("Discover ("+scopeLabel+")", args...),
+		m.runJobCmd(label+" ("+scopeLabel+")", args...),
 		pollTickCmd(),
 	)
 }
@@ -658,11 +694,8 @@ func (m appModel) updateVaultPicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		// If cursor is on "All vaults" (last item) and nothing checked, chosen stays empty (= all vaults).
 		m.targetVaults = chosen
-		m.manifest = Manifest{}
-		m.hasManifest = false
-		m.rebuildTableRows()
 		m.mode = modeDashboard
-		cmd := m.startDiscoverCmd()
+		cmd := m.startScanCmd(true)
 		return m, cmd
 	}
 	return m, nil
@@ -976,6 +1009,7 @@ func (m appModel) renderFooter() string {
 	keys := strings.Join([]string{
 		hk("v", "vaults"),
 		hk("d", "discover"),
+		hk("w", "Watchtower"),
 		hk("p", "probe"),
 		hk("t", "dry-run"),
 		hk("r", "pilot 1"),
@@ -1055,7 +1089,7 @@ func (m appModel) renderVaultPicker() tea.View {
 	hints := strings.Join([]string{
 		m.theme.keyHint.Render("↑/↓") + " " + m.theme.keyDesc.Render("move"),
 		m.theme.keyHint.Render("space") + " " + m.theme.keyDesc.Render("multi-select"),
-		m.theme.keyHint.Render("enter") + " " + m.theme.keyDesc.Render("discover now"),
+		m.theme.keyHint.Render("enter") + " " + m.theme.keyDesc.Render("scan Watchtower"),
 		m.theme.keyHint.Render("a") + " " + m.theme.keyDesc.Render("reconnect"),
 		m.theme.keyHint.Render("q") + " " + m.theme.keyDesc.Render("quit"),
 	}, "  ")
@@ -1083,7 +1117,8 @@ func (m appModel) renderHelpModal() tea.View {
 		m.theme.panelTitle.Render("ROTATO OPERATOR CONTROLS"),
 		"",
 		row("v", "Open 1Password vault picker"),
-		row("d", "Discover eligible logins in selected vault(s)"),
+		row("d", "Broader discovery without Watchtower confirmation tags"),
+		row("w", "Scan Watchtower and review candidate logins"),
 		row("p", "Probe selected site for sign-in form (no credentials)"),
 		row("t", "Dry-run scope & MFA preflight across manifest"),
 		row("r", "Pilot rotation on the selected account"),

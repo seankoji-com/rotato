@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rotato"
 version = "0.1.0"
-description = "Deterministic, zero-lockout credential rotation and TOTP enrollment harness with a Charm v2 Go TUI"
+description = "1Password Watchtower remediation, supervised password rotation and TOTP enrollment"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

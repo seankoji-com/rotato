@@ -21,6 +21,7 @@ type Manifest struct {
 }
 
 type AccountTarget struct {
+	ReviewProtection  bool     `json:"review_protection"`
 	ItemID            string   `json:"item_id"`
 	VaultID           string   `json:"vault_id"`
 	VaultName         string   `json:"vault_name"`

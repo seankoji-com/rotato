@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from rotato.models import PageElement, PageSnapshot
 
@@ -385,6 +386,9 @@ def detect_captcha(
         if "access" in phrase and "denied" in phrase and element_count > 12:
             return None
         return "human_gate"
+    path = urlsplit(url).path.lower()
+    if re.search(r"/(?:re|h)?captcha(?:/|$)", path):
+        return "recaptcha" if "recaptcha" in path else "captcha"
     return None
 
 
