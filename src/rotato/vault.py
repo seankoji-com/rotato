@@ -95,6 +95,8 @@ class AuditLogin:
     manual_item: bool = False
     item_version: int | None = None
     registrable_domain: str = ""
+    title: str = ""
+    host: str = ""
 
 
 @dataclass(frozen=True)
@@ -129,8 +131,13 @@ class VaultAdapter(Protocol):
         include_all_in_scope: bool = True,
         batch_size: int = 50,
         progress_cb: Callable[[int, int], None] | None = None,
+        breach_check: Callable[[set[str]], set[str]] | None = None,
     ) -> DiscoverySummary:
-        """Scan logins strictly in memory and return a secret-free target manifest."""
+        """Scan logins strictly in memory and return a secret-free target manifest.
+
+        ``breach_check`` receives uppercase SHA-1 digests of distinct passwords (never the passwords) and
+        returns the digests known to be breached. Matching logins gain the ``vulnerable`` finding.
+        """
         ...
 
     def read_account_credentials(self, item_id: str, vault_id: str) -> AccountCredentials:

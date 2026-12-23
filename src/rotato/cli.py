@@ -16,7 +16,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from rotato import __version__, desktop, watchtower
+from rotato import __version__, desktop, guide, pwned, watchtower
+from rotato import directory as site_directory
 from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url, redact_cdp_url
 from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
@@ -35,7 +36,7 @@ from rotato.llm_client import (
     resolve_planner_preset,
 )
 from rotato.models import ENGINE_VERSION, AccountState, AccountTarget, RunPolicy
-from rotato.onepassword import OnePasswordAdapter
+from rotato.onepassword import OnePasswordAdapter, OnePasswordError, resolve_desktop_account
 from rotato.state import RunLockError, StateStore, acquire_run_lock, parse_state
 from rotato.vault import VaultAdapter
 
@@ -499,6 +500,111 @@ def cmd_watchtower(args: argparse.Namespace, cfg: RotatoConfig) -> int:
             "summary": f"{counts['actionable']} items to review. {len(ready)} candidates, "
             f"{counts['requires_review']} need protection checks. "
             + ("Verified desktop list." if refs else "Desktop counts included." if native else "Local checks only."),
+        }
+    )
+    return EXIT_OK
+
+
+INTERNAL_STATE_FILES = frozenset(
+    {
+        "state.sqlite3",
+        "state.sqlite3-wal",
+        "state.sqlite3-shm",
+        ".run.lock",
+        "audit.jsonl",
+        "progress.json",
+        "guide.json",
+    }
+)
+
+
+def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
+    """Write the private step-by-step plan. Reads the vault only; never signs in to a site."""
+    if args.offline and (args.check_breaches or args.check_links or args.refresh_directory):
+        raise ValueError(
+            "--offline makes no network requests. Drop --check-breaches, --check-links or --refresh-directory."
+        )
+    state_dir = Path(args.state_dir).expanduser().resolve()
+    progress_path = state_dir / "guide.json"
+    page = Path(args.output).expanduser().resolve() if args.output else state_dir / "guide.html"
+    if page.suffix.lower() != ".html" or page.name in INTERNAL_STATE_FILES:
+        raise ValueError("Choose an .html output path outside Rotato's internal state files")
+    breached = guide.normalise_sites(args.breached_site or ())
+    try:
+        supplied = watchtower.load_findings(Path(args.findings).expanduser()) if args.findings else {}
+    except (ValueError, OSError) as exc:
+        raise ValueError("Invalid findings file. Supply vault_id, item_id and recognised findings only.") from exc
+    snapshot = None if args.restart else guide.load_snapshot(progress_path)
+    sites = site_directory.load(state_dir / "directory", offline=args.offline, refresh=args.refresh_directory)
+
+    vault = _build_vault(args, cfg, dry_run=True)
+    try:
+        summary = vault.discover_reused_logins(
+            vaults=tuple(args.vault or ()),
+            extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+            include_all_in_scope=True,
+            breach_check=pwned.check if args.check_breaches else None,
+        )
+    finally:
+        vault.close()
+    if not summary.total_logins_scanned:
+        raise ValueError("No active Logins scanned. Check vault access and selection.")
+    try:
+        account = guide.account_uuid(resolve_desktop_account(getattr(args, "op_account", None) or cfg.op_account))
+    except OnePasswordError:
+        account = ""
+
+    plan, progress = guide.build(
+        summary,
+        directory=sites,
+        snapshot=snapshot,
+        scope={"vaults": sorted({v.strip().lower() for v in args.vault or () if v.strip()})},
+        breached_sites=breached,
+        supplied=supplied,
+        breach_checked=args.check_breaches,
+        account=account,
+    )
+    if args.check_links:
+        hosts = {e.host for e in (*plan.finish, *plan.change) if e.linkable}
+        guide.attach_links(plan, guide.check_change_links(hosts, denied=_merge_denied(cfg, args.deny_domain)))
+    _save_private(page, guide.render(plan))
+    _save_private(progress_path, json.dumps(progress, indent=2, sort_keys=True))
+
+    to_change = len(plan.change) + len(plan.finish)
+    urgent = sum(e.tier <= 1 for e in plan.change)
+    p = plan.progress
+    lines = [
+        f"{to_change} password{'s' if to_change != 1 else ''} to change"
+        + (f" ({urgent} urgent)" if urgent else "")
+        + f". {len(plan.upgrade)} more login{'s' if len(plan.upgrade) != 1 else ''} can add a second factor.",
+    ]
+    if snapshot is not None and p.change_total:
+        lines.append(f"Fixed since you started: {len(p.change_fixed)} of {p.change_total} (confirmed by this scan).")
+    if args.check_breaches:
+        lines.append("Breach check: done (k-anonymity: 5 characters of each hash left this device).")
+    else:
+        lines.append("Breach check: off. Add --check-breaches to check passwords against Have I Been Pwned.")
+    lines.append(f"Second-factor data: {sites.status}.")
+    lines.append(f"Private guide: {page.as_uri()}")
+    print("\n".join(lines))
+    if args.open:
+        import webbrowser
+
+        webbrowser.open(page.as_uri())
+    _emit_result(
+        {
+            "command": "guide",
+            "ok": True,
+            "counts": {
+                "scanned": plan.scanned,
+                "change": to_change,
+                "urgent": urgent,
+                "upgrade": len(plan.upgrade),
+                "fixed": len(p.change_fixed),
+                "baseline": p.change_total,
+                "upgraded": len(p.upgrade_done),
+            },
+            "summary": lines[0],
         }
     )
     return EXIT_OK
@@ -1071,6 +1177,47 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
 
     p_vaults = sub.add_parser("vaults", help="List accessible vaults (JSON)")
     p_vaults.set_defaults(func=cmd_vaults)
+
+    p_guide = sub.add_parser(
+        "guide",
+        help="Private step-by-step plan: change risky passwords and add MFA or passkeys yourself",
+        description=(
+            "Scan the vault and write a private page that puts the riskiest logins first and links each one to "
+            "its change-password page. You make each change in your own browser. Run again to confirm what is "
+            "fixed. Reads the vault only: no browser automation and no vault changes."
+        ),
+    )
+    p_guide.add_argument(
+        "--breached-site",
+        action="append",
+        metavar="DOMAIN",
+        help="A site that reported a breach. It and every login sharing its password go first (repeatable)",
+    )
+    p_guide.add_argument(
+        "--check-breaches",
+        action="store_true",
+        help="Check passwords against Have I Been Pwned. Only 5 characters of each SHA-1 hash leave this device",
+    )
+    p_guide.add_argument(
+        "--check-links",
+        action="store_true",
+        help="Ask each site you need to fix whether its change-password link works (anonymous requests)",
+    )
+    p_guide.add_argument("--vault", action="append", help="Limit to these vault names or IDs (repeatable)")
+    p_guide.add_argument("--deny-domain", action="append", help="Additional domain suffix to treat as excluded")
+    p_guide.add_argument("--findings", help="Local JSON list of vault_id, item_id and Watchtower findings")
+    p_guide.add_argument("--output", help="Private HTML page (default: STATE_DIR/guide.html)")
+    p_guide.add_argument("--open", action="store_true", help="Open the page in your browser")
+    p_guide.add_argument(
+        "--offline", action="store_true", help="Make no network requests. Uses cached second-factor data if any"
+    )
+    p_guide.add_argument(
+        "--refresh-directory", action="store_true", help="Download second-factor data even if the cache is fresh"
+    )
+    p_guide.add_argument(
+        "--restart", action="store_true", help="Forget earlier progress and breached-site reports and start again"
+    )
+    p_guide.set_defaults(func=cmd_guide)
 
     audit = sub.add_parser(
         "watchtower",

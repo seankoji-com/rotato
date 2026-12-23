@@ -470,8 +470,13 @@ class OnePasswordAdapter:
         include_all_in_scope: bool = True,
         batch_size: int = 50,
         progress_cb: Callable[[int, int], None] | None = None,
+        breach_check: Callable[[set[str]], set[str]] | None = None,
     ) -> DiscoverySummary:
-        """Scan 1Password Login items strictly in memory via SDK and return a secret-free target manifest."""
+        """Scan 1Password Login items strictly in memory via SDK and return a secret-free target manifest.
+
+        With ``breach_check``, distinct password SHA-1 digests (held in memory for this call only) are passed
+        to the checker, and logins whose digest it returns gain the ``vulnerable`` finding.
+        """
         all_vaults = self.list_vaults()
         if vaults:
             wanted = {v.strip().lower() for v in vaults if v.strip()}
@@ -557,10 +562,15 @@ class OnePasswordAdapter:
             scope_decision = evaluate_url_scope(primary_url, extra_denied_domains=extra_denied_domains)
 
             pw_cluster = ""
+            pw_sha1 = ""
             if password:
                 pw_cluster = hashlib.blake2b(password.encode("utf-8"), key=salt, digest_size=12).hexdigest()
                 if scope_decision.registrable_domain:
                     hash_to_domains[pw_cluster].add(scope_decision.registrable_domain)
+                if breach_check is not None:
+                    # Pwned Passwords is keyed by SHA-1. Only a 5-character prefix of it leaves this process.
+                    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+                    pw_sha1 = hashlib.sha1(password.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
 
             parsed_items.append(
                 {
@@ -581,8 +591,16 @@ class OnePasswordAdapter:
                     "short_password": 0 < len(password) < 12,
                     "item_version": getattr(full_item, "version", None),
                     "pw_cluster": pw_cluster,
+                    "pw_sha1": pw_sha1,
                 }
             )
+
+        if breach_check is not None:
+            breached = breach_check({e["pw_sha1"] for e in parsed_items if e["pw_sha1"]})
+            for entry in parsed_items:
+                if entry["pw_sha1"] in breached and "vulnerable" not in entry["findings"]:
+                    entry["findings"] = ("vulnerable", *entry["findings"])
+                entry["pw_sha1"] = ""
 
         reused_across_hosts = 0
         skipped_out_of_scope = 0
@@ -608,6 +626,8 @@ class OnePasswordAdapter:
                     short_password=entry["short_password"],
                     item_version=entry["item_version"],
                     registrable_domain=entry["scope"].registrable_domain,
+                    title=entry["title"],
+                    host=entry["scope"].host,
                     in_scope=entry["scope"].allowed,
                     reuse_count=frequencies[cluster],
                     reuse_group=groups.get(cluster),
