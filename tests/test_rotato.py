@@ -4,6 +4,7 @@ browser is available) the real harness driving real Chromium against in-memory f
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1577,7 +1578,8 @@ def _browser_available() -> bool:
 @pytest.fixture(scope="module")
 def chromium_ready() -> None:
     if not _browser_available():
-        pytest.skip("Playwright Chromium is not available here")
+        # A skip would turn CI green without having opened a browser.
+        (pytest.fail if os.environ.get("CI") else pytest.skip)("Playwright Chromium is not available here")
 
 
 def _scenario_names() -> list[str]:
@@ -1586,6 +1588,7 @@ def _scenario_names() -> list[str]:
     return [scenario.name for scenario in scenarios()]
 
 
+@pytest.mark.browser
 @pytest.mark.parametrize("name", _scenario_names())
 def test_end_to_end_scenario_in_real_browser(name: str, chromium_ready: None) -> None:
     from rotato.selftest import ScriptedPlanner, run_scenario, scenarios
@@ -2265,6 +2268,7 @@ def test_hitrate_headed_fallback_recovers_headless_bot_wall_and_allow_domains(
         store.close()
 
 
+@pytest.mark.browser
 def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) -> None:
     """Real Chromium: disabled submit button unlocks after fill+blur and custom div labels are extracted."""
     from rotato.browser import PlaywrightBrowserFactory
@@ -2324,6 +2328,7 @@ def test_hitrate_browser_disabled_submit_blur_and_custom_labels(tmp_path: Path) 
         store.close()
 
 
+@pytest.mark.browser
 def test_hitrate_auth0_shadowed_form_action_and_http_refusal(tmp_path: Path) -> None:
     """Real Chromium: <button name='action'> must not break HTTPS fill/submit, while HTTP action is still refused."""
     from rotato.browser import PlaywrightBrowserFactory, SecretFillRefused
@@ -2580,6 +2585,7 @@ def test_hitrate_auth0_identifier_prefers_email_and_invisible_captcha_400() -> N
     assert "hidden_captcha_token" in step_res.reason
 
 
+@pytest.mark.browser
 def test_hitrate_ref_shift_after_password_fill_does_not_skip_submit(tmp_path: Path) -> None:
     """Real Chromium: mounting a new element above the password input must not trigger false auto_submitted."""
     from rotato.browser import PlaywrightBrowserFactory
@@ -2702,6 +2708,7 @@ def test_hitrate_pause_on_captcha_promotes_to_headed_and_resumes_when_user_solve
     assert find_login_rejection(["メールアドレスまたはパスワードが正しくありません。"], []) == "bad_credentials"
 
 
+@pytest.mark.browser
 def test_hitrate_clickable_hrefless_anchors_and_spa_menu_items(tmp_path: Path) -> None:
     """Real Chromium: href-less <a> toolbar links and cursor:pointer menu <li> items are collected and clickable."""
     from rotato.browser import PlaywrightBrowserFactory

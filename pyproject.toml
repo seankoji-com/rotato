@@ -55,6 +55,7 @@ packages = ["src/rotato"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["browser: needs a real Chromium; pull request CI runs only the scenarios named in ci.yml"]
 
 [tool.ruff]
 line-length = 120

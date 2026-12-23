@@ -50,6 +50,7 @@ def test_scope_drift():
             helper["select"](invalid, 2)
 
 
+@pytest.mark.browser
 def test_offline_resume(tmp_path):
     path = tmp_path / "check.html"
     source = report().replace("example4.test", "&lt;img src=x&gt;")
