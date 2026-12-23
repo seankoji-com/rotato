@@ -69,6 +69,22 @@ class OnePasswordError(VaultError):
     """Raised when 1Password SDK calls fail (never includes raw secrets in message)."""
 
 
+class NoAccountError(OnePasswordError):
+    """No 1Password account name or UUID could be found for DesktopAuth."""
+
+
+class SdkMissingError(OnePasswordError):
+    """The optional onepassword-sdk package is not installed."""
+
+
+class DesktopAuthError(OnePasswordError):
+    """The 1Password desktop app refused, did not answer, or is locked."""
+
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail  # sanitised reason from the SDK, for display
+
+
 def resolve_desktop_account(explicit: str | None = None) -> str:
     """Resolve the 1Password Desktop account name or UUID for DesktopAuth IPC."""
     if explicit and explicit.strip():
@@ -102,7 +118,7 @@ def resolve_desktop_account(explicit: str | None = None) -> str:
                         return uuid
         except Exception:  # noqa: BLE001
             pass
-    raise OnePasswordError(
+    raise NoAccountError(
         "No 1Password Desktop account configured. Set OP_ACCOUNT / ROTATO_OP_ACCOUNT or pass --op-account "
         "with the account name shown in the 1Password desktop sidebar (or its account UUID)."
     )
@@ -149,9 +165,10 @@ class _AsyncSdkBridge:
             return future.result(timeout=timeout_s)
         except TimeoutError:
             future.cancel()
-            raise OnePasswordError(
+            raise DesktopAuthError(
                 f"1Password DesktopAuth request timed out after {int(timeout_s)}s "
-                "(check whether 1Password Desktop is unlocked or awaiting approval)"
+                "(check whether 1Password Desktop is unlocked or awaiting approval)",
+                f"no answer within {int(timeout_s)} seconds; it may be waiting for your approval",
             ) from None
 
     async def _get_client(self) -> Any:
@@ -160,7 +177,7 @@ class _AsyncSdkBridge:
         try:
             from onepassword import Client, DesktopAuth
         except ImportError as exc:
-            raise OnePasswordError(
+            raise SdkMissingError(
                 "onepassword-sdk is not installed. Install with `uv sync --extra onepassword` "
                 "or `pip install 'rotato[onepassword]'`."
             ) from exc
@@ -173,9 +190,10 @@ class _AsyncSdkBridge:
             )
         except Exception as exc:  # noqa: BLE001
             detail = _safe_op_error(str(exc))
-            raise OnePasswordError(
+            raise DesktopAuthError(
                 f"1Password DesktopAuth failed ({detail}). "
-                "Verify 1Password Desktop is unlocked and Developer -> Integrate with other apps is enabled."
+                "Verify 1Password Desktop is unlocked and Developer -> Integrate with other apps is enabled.",
+                detail,
             ) from None
         return self._client
 
@@ -470,8 +488,13 @@ class OnePasswordAdapter:
         include_all_in_scope: bool = True,
         batch_size: int = 50,
         progress_cb: Callable[[int, int], None] | None = None,
+        breach_check: Callable[[set[str]], set[str]] | None = None,
     ) -> DiscoverySummary:
-        """Scan 1Password Login items strictly in memory via SDK and return a secret-free target manifest."""
+        """Scan 1Password Login items strictly in memory via SDK and return a secret-free target manifest.
+
+        With ``breach_check``, distinct password SHA-1 digests (held in memory for this call only) are passed
+        to the checker, and logins whose digest it returns gain the ``vulnerable`` finding.
+        """
         all_vaults = self.list_vaults()
         if vaults:
             wanted = {v.strip().lower() for v in vaults if v.strip()}
@@ -557,10 +580,15 @@ class OnePasswordAdapter:
             scope_decision = evaluate_url_scope(primary_url, extra_denied_domains=extra_denied_domains)
 
             pw_cluster = ""
+            pw_sha1 = ""
             if password:
                 pw_cluster = hashlib.blake2b(password.encode("utf-8"), key=salt, digest_size=12).hexdigest()
                 if scope_decision.registrable_domain:
                     hash_to_domains[pw_cluster].add(scope_decision.registrable_domain)
+                if breach_check is not None:
+                    # Pwned Passwords is keyed by SHA-1. Only a 5-character prefix of it leaves this process.
+                    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+                    pw_sha1 = hashlib.sha1(password.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
 
             parsed_items.append(
                 {
@@ -581,8 +609,16 @@ class OnePasswordAdapter:
                     "short_password": 0 < len(password) < 12,
                     "item_version": getattr(full_item, "version", None),
                     "pw_cluster": pw_cluster,
+                    "pw_sha1": pw_sha1,
                 }
             )
+
+        if breach_check is not None:
+            breached = breach_check({e["pw_sha1"] for e in parsed_items if e["pw_sha1"]})
+            for entry in parsed_items:
+                if entry["pw_sha1"] in breached and "vulnerable" not in entry["findings"]:
+                    entry["findings"] = ("vulnerable", *entry["findings"])
+                entry["pw_sha1"] = ""
 
         reused_across_hosts = 0
         skipped_out_of_scope = 0
@@ -608,6 +644,8 @@ class OnePasswordAdapter:
                     short_password=entry["short_password"],
                     item_version=entry["item_version"],
                     registrable_domain=entry["scope"].registrable_domain,
+                    title=entry["title"],
+                    host=entry["scope"].host,
                     in_scope=entry["scope"].allowed,
                     reuse_count=frequencies[cluster],
                     reuse_group=groups.get(cluster),
@@ -815,8 +853,10 @@ class OnePasswordAdapter:
 
 __all__ = [
     "ACCOUNT_CONFIG_PATH",
+    "DesktopAuthError",
     "DiscoverySummary",
     "MIN_PASSWORD_LENGTH",
+    "NoAccountError",
     "OnePasswordAdapter",
     "OnePasswordError",
     "PREVIOUS_FIELD_LABEL",
@@ -826,6 +866,7 @@ __all__ = [
     "STAGED_AT_FIELD_LABEL",
     "STAGED_FIELD_LABEL",
     "STAGED_TOTP_FIELD_LABEL",
+    "SdkMissingError",
     "UNUSED_FIELD_LABEL",
     "VaultRecord",
     "generate_strong_password",

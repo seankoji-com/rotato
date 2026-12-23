@@ -1,10 +1,54 @@
 # rotato
 
-**Act on 1Password Watchtower findings and rotate passwords on accounts without MFA or passkeys.**
+**Change the right passwords quickly after a breach, then add MFA or passkeys where sites support them.**
 
 [Documentation & Interactive Vault Simulator](https://seankoji-com.github.io/rotato/) · [Releases](https://github.com/seankoji-com/rotato/releases) · [Security Policy](SECURITY.md)
 
-Rotato turns Watchtower findings and local vault checks into a prioritised action list. It includes unique passwords on accounts without a second factor. The Python CLI and Go TUI support supervised password changes and optional authenticator enrolment (TOTP). Rotato stages a new password in 1Password before submitting it and verifies it in a fresh browser session before promotion. Site lockouts are still possible.
+Rotato reads your 1Password vault, decides which passwords to change first, and gives you a private page that links each account straight to its change-password page. You make each change in your own browser, where you are already signed in and 1Password can generate and save the new password. Run Rotato again and it re-scans the vault to confirm what is fixed.
+
+## Fix passwords after a breach
+
+```bash
+uv tool install 'rotato[onepassword]'   # no browser download needed for this mode
+rotato guide --breached-site linkedin.com
+```
+
+That one command is the whole loop. Rotato scans your vault, checks it, writes a private page and opens it. You work down the page in your own browser. Then you run `rotato guide` again, and it re-scans the vault and confirms what you fixed.
+
+**Before the first run:** unlock 1Password Desktop and turn on **Settings → Developer → Integrate with other apps**. 1Password asks you to approve Rotato the first time. If Rotato can't tell which account to read, it says so. Add `--account "NAME"` with the account name shown in the 1Password sidebar. Rotato remembers it.
+
+What a run does:
+
+- **Scans active Logins in memory.** It never signs in to a site and never changes the vault.
+- **Checks each password against [Have I Been Pwned](https://haveibeenpwned.com/Passwords).** Only the first 5 characters of each password's SHA-1 hash leave your device, with response padding on. Turn this off with `--no-check-breaches`.
+- **Checks which sites support the standard [`/.well-known/change-password`](https://w3c.github.io/webappsec-change-password-url/) link.** It sends two anonymous requests per site, plus any redirects, and every request must go to a public HTTPS address. Sites without the link get **Open site** instead of a link that would fail. Results are kept for two weeks. Turn this off with `--no-check-links`.
+- **Writes the page** to `~/.local/state/rotato/guide.html` and opens it when you run Rotato in a terminal. Use `--no-open` to skip opening it.
+
+The page lists:
+
+1. **Passwords to change, most urgent first.** A site you name with `--breached-site` comes first, together with every other login that uses the same password. Next come passwords found in known breaches, then reused passwords, with each reuse group kept together, then weak and short passwords.
+2. **Logins that can add a second factor.** These are accounts with a sound password and no MFA saved, on sites that the public [2FA Directory](https://2fa.directory) and [Passkeys Directory](https://passkeys.directory) list as supporting passkeys or authenticator apps. Each card links to the site's own setup instructions. Password cards show the same links, so you can add a factor while you are in the security settings.
+3. **Your progress.** After the first run, the page shows how many risky passwords you have changed and how many second factors you have added since you started. Each fixed login says what the scan confirmed. When everything is done, the page says so. Ticks on the page are reminders only: the re-scan is the check.
+
+For each password:
+
+1. Select **Change password**. Where a site has no shortcut, the card says **Open site** instead: go to its account or security settings. Sign in if the site asks.
+2. Let 1Password suggest a new password, submit the form, and choose **Update** when 1Password offers to save it. 1Password keeps the old password in the item's history.
+3. Tick **Done** and move to the next card. After a few, run `rotato guide` again.
+
+| Option | What it does |
+| --- | --- |
+| `--breached-site DOMAIN` | Puts this site and every login sharing its password first. Name it before you change its password. Each login keeps the warning until its item changes, including logins on that site added later. Rotato remembers the site, so later runs need no flag. After a new breach of a site you already named, start over with `--restart`. |
+| `--account NAME` | The 1Password account to read: its name in the sidebar or its sign-in address. Saved to `~/.config/rotato/op-account`. |
+| `--no-check-breaches`, `--no-check-links` | Skip the breach check or the link check for this run. The page says what it skipped. |
+| `--offline` | Makes no network requests. Uses cached second-factor data if any. |
+| `--no-open` | Writes the page without opening it. |
+| `--restart` | Forgets progress and breached-site reports and starts a new plan. |
+| `--vault NAME` | Limits the scan. Keep the same selection between runs. |
+
+If the breach check fails, for example because Have I Been Pwned can't be reached, Rotato still writes the plan and says at the top of the page why this run didn't check for breached passwords. When `rotato guide` writes to a pipe or file, its last line is a `RESULT` JSON summary for scripts. In a terminal it leaves that line out unless `ROTATO_RESULT=1` is set.
+
+Rotato can see TOTP codes and passkeys stored in 1Password. If you keep codes in another app, tag the item `Rotato/MFA` so Rotato stops suggesting it. The page contains item titles, domains and private item links. `guide.json` holds item IDs and versions, the sites you named as breached, and progress. `links.json` holds the change-link results for each site. None of these files contains passwords, usernames or anything derived from a password. Keep them on your device.
 
 ## Resume a private password review
 
@@ -72,7 +116,11 @@ The TUI starts with Watchtower when you select vaults. Press **w** to refresh th
 
 ---
 
-## Why Rotato?
+## Automated rotation (experimental)
+
+Rotato also has an engine that signs in to sites in Chromium and changes passwords without you. It rarely succeeds. In the first live trial it rotated 2 of 222 accounts (0.9%). Later work added CAPTCHA handling and real-Chrome sessions, and its live runs report one more completed rotation. Most sites block automated sign-in on purpose, with CAPTCHAs, bot checks, MFA prompts, emailed codes or single sign-on. Dashlane retired its automatic Password Changer, and Chrome's automated change works only on supported sites. Use `rotato guide` for real breach response. The rest of this README covers the engine.
+
+### Why the engine is built this way
 
 Automating password changes with a naive browser agent is dangerous: a dropped tab, silent password truncation, or hallucinated "success" can lock you out of your own account — and passing real credentials through an LLM leaks secrets into prompts and logs.
 
@@ -114,7 +162,9 @@ flowchart TD
 
 ---
 
-## Quickstart
+## Quickstart for the automated engine (experimental)
+
+This section sets up the experimental automated engine, its browser and the Go TUI. `rotato guide` needs none of it: use [Fix passwords after a breach](#fix-passwords-after-a-breach) above.
 
 ### 1. Install
 
