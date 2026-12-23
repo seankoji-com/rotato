@@ -1,6 +1,5 @@
 """Guided rotation. Synthetic vault, cached directory data, fake HTTP sessions: no network or real credentials."""
 
-import hashlib
 import json
 import os
 import re
@@ -15,12 +14,12 @@ from rotato.onepassword import OnePasswordAdapter, VaultRecord
 
 UUID = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 SHARED = "Shared-Secret-2019"
-
-
-def hibp_digest(password: bytes) -> str:
-    """The SHA-1 that Pwned Passwords' range API is keyed by (a protocol requirement, not a security choice)."""
-    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
-    return hashlib.sha1(password).hexdigest().upper()
+# Uppercase SHA-1 of public test strings, the form Pwned Passwords' range API uses. Precomputed.
+DIGEST = {
+    "Hunter2-Is-Public": "26B9A23FC9E79258D2FCAC08055F8327F78C54EC",
+    "password": "5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8",
+    "only-in-padding": "1ABBDF05488C5D277A8CDE728E4CC5CE7B5528B7",
+}
 
 
 def field(fid, value, ftype="Concealed", section=None, title=None):
@@ -193,7 +192,7 @@ def test_breach_check_sees_digests_only(monkeypatch, state, capsys):
     ]
     install(monkeypatch, items)
     seen = []
-    pwned_digest = hibp_digest(b"Hunter2-Is-Public")
+    pwned_digest = DIGEST["Hunter2-Is-Public"]
 
     def fake_check(digests):
         seen.append(set(digests))
@@ -322,8 +321,8 @@ def test_directory_download_cache_and_fallback(tmp_path):
 
 
 def test_pwned_range_check_uses_prefixes_and_ignores_padding():
-    hit = hibp_digest(b"password")
-    padded = hibp_digest(b"only-in-padding")
+    hit = DIGEST["password"]
+    padded = DIGEST["only-in-padding"]
     requested = []
 
     class Session:
