@@ -19,6 +19,8 @@ ERROR = "login:browser_error_page_after_submit"
 SHORT = "login:site_shortened_the_password_field"
 MISSING = "signed_in_but_not_changed:change_form_not_found"
 
+pytestmark = pytest.mark.browser
+
 
 @dataclass(frozen=True)
 class Case:
