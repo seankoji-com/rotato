@@ -42,13 +42,21 @@ def totp():
     return field("totp", "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP", "Totp", "s1", "one-time password")
 
 
-def install(monkeypatch, items):
+def install(monkeypatch, items, links=None):
+    """Fake vault. Link checks answer from `links` (host -> True/False/None) and record what was probed."""
     vault = OnePasswordAdapter(account_name="offline")
     monkeypatch.setattr(vault, "list_vaults", lambda: [VaultRecord("v", "Demo")])
     monkeypatch.setattr(vault, "list_login_overviews", lambda _: items)
     monkeypatch.setattr(vault, "get_items_batch", lambda vid, ids: [i for i in items if i.id in ids])
     monkeypatch.setattr(cli, "_build_vault", lambda *a, **kw: vault)
     monkeypatch.setattr(cli, "resolve_desktop_account", lambda _=None: UUID)
+    vault.probed = []
+
+    def check_links(hosts, **_):
+        vault.probed.append(set(hosts))
+        return {h: (links or {}).get(h) for h in hosts}
+
+    monkeypatch.setattr(guide, "check_change_links", check_links)
     return vault
 
 
@@ -129,6 +137,10 @@ def test_plan_page_and_progress(monkeypatch, state, capsys):
     assert "epsilon account" not in html and "onerror=alert" not in html
     assert html.index("Finish these first") < html.index("zeta account") < html.index("Change these passwords")
     assert "Rotato does not link to this address" in html and "192.168.1.1/.well-known" not in html
+    # A router has no https:// version, so the page does not suggest switching to one.
+    assert "Update it to https://" not in html
+    assert "Change 5 passwords" in html and '<details class="how panel" open>' in html
+    assert "The breach check was off for this run (offline)" in html
 
     # The person changes both shared passwords and adds an authenticator code to delta.
     items[0].fields[1].value, items[0].version = "Fresh-Unique-Alpha-91", 2
@@ -137,7 +149,7 @@ def test_plan_page_and_progress(monkeypatch, state, capsys):
     items[3].version = 2
     assert run(state, "--offline") == 0
     out = capsys.readouterr().out
-    assert "Fixed since you started: 2 of 5" in out
+    assert "2 of 5 risky passwords changed, 1 of 2 second factors added" in out
     # Alpha's password is fixed, and its site supports an authenticator app, so it moves to the upgrade list.
     assert result(out)["counts"] == dict(scanned=8, change=3, urgent=0, upgrade=1, fixed=2, baseline=5, upgraded=1)
     html = page.read_text()
@@ -145,7 +157,12 @@ def test_plan_page_and_progress(monkeypatch, state, capsys):
     assert "alpha account" in upgrade and "turn on an authenticator app" in upgrade and "javascript:" not in html
     fixed = html[html.index("Fixed since you started") :]
     assert "alpha account" in fixed and "beta account" in fixed and "delta account" in fixed
-    assert "2 of 5 fixed" in html
+    # Each fixed login says what the scan confirmed.
+    delta = fixed[fixed.index("delta account") :].split("</li>")[0]
+    assert "Second factor added" in delta and "Password changed" not in delta
+    assert "Password changed" in fixed[fixed.index("alpha account") :].split("</li>")[0]
+    assert "3 passwords left to change" in html and "<strong>2 of 5</strong>" in html
+    assert '<details class="how panel">' in html  # the how-to folds away after the first run
     assert_no_secrets(items, html, (state / "guide.json").read_text(), out)
 
 
@@ -365,6 +382,7 @@ def test_change_link_check_follows_safe_redirects_only():
         "https://good.example/settings/security": (200, ""),
         "https://good.example" + guide.NOT_200_PROBE: (404, ""),
         "https://missing.example" + well_known: (404, ""),
+        "https://walled.example" + well_known: (403, ""),  # a bot wall says nothing about the shortcut
         "https://liar.example" + well_known: (200, ""),
         "https://liar.example" + guide.NOT_200_PROBE: (200, ""),
         # Each of these redirects must be refused before any request is sent to the target.
@@ -395,6 +413,7 @@ def test_change_link_check_follows_safe_redirects_only():
         return public.get(host, ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"])
 
     hosts = {"good.example", "missing.example", "liar.example", "literal.example", "rebind.example", "short.example"}
+    hosts |= {"walled.example"}
     hosts |= {"mapped.example", "port.example", "deny.example", "plain.example"}
     hosts |= {"slash.example", "slash2.example", "userinfo.example", "idn.example"}
     status = guide.check_change_links(hosts, denied=("blocked.example",), session_factory=Session, resolve=resolve)
@@ -438,6 +457,104 @@ def test_progress_file_validation_and_relative_output(monkeypatch, state, capsys
     assert run(state, "--offline", "--output", "relative.html") == 0
     assert result(capsys.readouterr().out)["ok"] is True
     assert (state / "relative.html").exists()
+
+
+def test_checks_run_by_default_and_links_are_cached(monkeypatch, state, capsys):
+    items = [
+        login("a", "https://a.example/", "Hunter2-Is-Public"),
+        login("b", "https://b.example/", "abc12345"),
+        login("c", "https://c.example/", "short1"),
+    ]
+    vault = install(monkeypatch, items, links={"a.example": True, "b.example": False})
+    checked = []
+    monkeypatch.setattr(pwned, "check", lambda digests: checked.append(digests) or {DIGEST["Hunter2-Is-Public"]})
+    assert run(state) == 0
+    out = capsys.readouterr().out
+    assert checked and vault.probed == [{"a.example", "b.example", "c.example"}]
+    assert "Breach check: 1 password found in known breaches" in out
+    assert "checked 3 sites; 1 has no shortcut, so its card opens the site instead" in out
+    html = (state / "guide.html").read_text()
+    assert "https://a.example/.well-known/change-password" in html
+    assert "https://b.example/.well-known/change-password" not in html  # no shortcut: Open site instead
+    assert "The breach check was off" not in html
+    # Definite answers are kept for two weeks; only the inconclusive host is asked again.
+    cache = json.loads((state / "links.json").read_text())
+    assert set(cache) == {"a.example", "b.example"} and os.stat(state / "links.json").st_mode & 0o777 == 0o600
+    assert run(state) == 0
+    assert vault.probed[-1] == {"c.example"}
+    capsys.readouterr()
+    # Each check can be turned off on its own.
+    assert run(state, "--no-check-links", "--no-check-breaches") == 0
+    assert len(vault.probed) == 2 and len(checked) == 2
+    assert "The breach check was off for this run," in capsys.readouterr().out
+
+
+def test_failed_breach_lookup_still_writes_the_plan(monkeypatch, state, capsys):
+    install(monkeypatch, [login("a", "https://a.example/", "abc12345")])
+
+    def down(_digests):
+        raise pwned.PwnedCheckError("Pwned Passwords lookup failed (ConnectionError)")
+
+    monkeypatch.setattr(pwned, "check", down)
+    assert run(state, "--no-check-links") == 0
+    out = capsys.readouterr().out
+    assert result(out)["counts"]["change"] == 1
+    html = (state / "guide.html").read_text()
+    assert "Couldn't reach Have I Been Pwned" in html and "lookup failed this run" in html
+    assert "Couldn't reach Have I Been Pwned" in out
+
+
+def test_vault_errors_say_what_to_do(monkeypatch, state, capsys, tmp_path):
+    from rotato import onepassword
+
+    install(monkeypatch, [login("a", "https://a.example/", "abc12345")])
+
+    def fail(error):
+        def build(*_a, **_kw):
+            raise error
+
+        monkeypatch.setattr(cli, "_build_vault", build)
+
+    fail(onepassword.NoAccountError("No 1Password Desktop account configured."))
+    assert run(state, "--offline") == 1
+    err = capsys.readouterr().err
+    assert 'rotato guide --account "NAME"' in err and "ERROR" not in err and "Error" not in err
+    fail(onepassword.DesktopAuthError("DesktopAuth failed", "connection was refused"))
+    assert run(state, "--offline") == 1
+    err = capsys.readouterr().err
+    assert "Unlock the 1Password app" in err and "1Password said: connection was refused" in err
+
+    # An account named once is remembered privately for the next run.
+    saved = tmp_path / "config" / "op-account"
+    monkeypatch.setattr(onepassword, "ACCOUNT_CONFIG_PATH", saved)
+    install(monkeypatch, [login("a", "https://a.example/", "abc12345")])
+    assert run(state, "--offline", "--account", "Personal") == 0
+    assert saved.read_text() == "Personal\n" and os.stat(saved).st_mode & 0o777 == 0o600
+    assert "Saved 'Personal' as your 1Password account" in capsys.readouterr().out
+    assert run(state, "--offline", "--account", "Personal") == 0
+    assert "Saved" not in capsys.readouterr().out
+
+
+def test_finish_page_and_terminal_output(monkeypatch, state, capsys):
+    items = [login("a", "https://a.example/", "abc12345"), login("b", "https://b.example/", "Unique-Strong-Pass-77")]
+    install(monkeypatch, items)
+    assert run(state, "--offline") == 0
+    capsys.readouterr()
+    items[0].fields[1].value, items[0].version = "Brand-New-Strong-Pass-41", 2
+    assert run(state, "--offline") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("You're all done.")
+    html = (state / "guide.html").read_text()
+    assert "You're all done" in html and "What next" in html and "rotato guide --restart" in html
+    assert 'id="hide"' not in html  # no cards, so no toggle to hide them
+    assert "<svg" in html and "Password changed" in html
+
+    # A person at a terminal gets the summary without the machine-readable RESULT line.
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    cli._emit_result({"ok": True})
+    monkeypatch.setenv("ROTATO_RESULT", "1")
+    cli._emit_result({"ok": True})
+    assert capsys.readouterr().out.count("RESULT ") == 1
 
 
 def test_new_login_on_a_declared_breached_site(monkeypatch, state, capsys):

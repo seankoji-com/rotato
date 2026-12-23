@@ -13,11 +13,13 @@ import stat
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from rotato import __version__, desktop, guide, pwned, watchtower
 from rotato import directory as site_directory
+from rotato import onepassword as onepassword_module
 from rotato.browser import PLAYWRITER_DEFAULT_CDP_URL, PlaywrightBrowserFactory, is_local_cdp_url, redact_cdp_url
 from rotato.captcha_solver import LocalModelCaptchaSolver
 from rotato.config import (
@@ -36,7 +38,14 @@ from rotato.llm_client import (
     resolve_planner_preset,
 )
 from rotato.models import ENGINE_VERSION, AccountState, AccountTarget, RunPolicy
-from rotato.onepassword import OnePasswordAdapter, OnePasswordError, resolve_desktop_account
+from rotato.onepassword import (
+    DesktopAuthError,
+    NoAccountError,
+    OnePasswordAdapter,
+    OnePasswordError,
+    SdkMissingError,
+    resolve_desktop_account,
+)
 from rotato.state import RunLockError, StateStore, acquire_run_lock, parse_state
 from rotato.vault import VaultAdapter
 
@@ -76,8 +85,18 @@ STATE_ADVICE: dict[str, str] = {
 
 
 def _emit_result(payload: dict[str, Any]) -> None:
-    """Last stdout line, machine-readable. The TUI and scripts read this instead of the exit code."""
+    """Last stdout line, machine-readable. The TUI and scripts read this instead of the exit code.
+
+    Printed when stdout is a pipe or file (the TUI, scripts and tests) or when ROTATO_RESULT=1. A person
+    reading a terminal gets the human summary only.
+    """
+    if sys.stdout.isatty() and os.environ.get("ROTATO_RESULT") != "1":
+        return
     print("RESULT " + json.dumps(payload, sort_keys=True), flush=True)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def _load_manifest(path: Path) -> list[AccountTarget]:
@@ -514,8 +533,110 @@ INTERNAL_STATE_FILES = frozenset(
         "audit.jsonl",
         "progress.json",
         "guide.json",
+        "links.json",
     }
 )
+
+
+def _guide_vault_error(exc: OnePasswordError) -> Exception:
+    """Turn 1Password failures into the next thing the person should do."""
+    if isinstance(exc, NoAccountError):
+        return ValueError(
+            "Rotato needs to know which 1Password account to read. Run "
+            'rotato guide --account "NAME" with the account name shown in the 1Password sidebar '
+            "(or its sign-in address). Rotato remembers it for next time."
+        )
+    if isinstance(exc, SdkMissingError):
+        return ValueError(
+            "This install has no 1Password support. Reinstall with: uv tool install 'rotato[onepassword]'"
+        )
+    if isinstance(exc, DesktopAuthError):
+        return ValueError(
+            "Couldn't connect to 1Password. Unlock the 1Password app, turn on Settings > Developer > "
+            "Integrate with other apps, and approve Rotato if 1Password asks. Then run rotato guide again."
+            + (f"\n1Password said: {exc.detail}" if exc.detail else "")
+        )
+    return exc
+
+
+def _remember_account(account: str) -> str:
+    """Save an explicitly chosen account name where resolve_desktop_account looks first after the config."""
+    path = onepassword_module.ACCOUNT_CONFIG_PATH
+    try:
+        if path.read_text(encoding="utf-8").strip() == account:
+            return ""
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _save_private(path, account)
+    return f"Saved {account!r} as your 1Password account for next time ({path})."
+
+
+def _guide_notices(*, offline: bool, check_breaches: bool, breach_failure: str, directory_empty: bool) -> list[str]:
+    notices = []
+    if breach_failure:
+        notices.append(
+            "Couldn't reach Have I Been Pwned, so this run didn't look for passwords in known breaches. "
+            "Earlier breach findings stay until those passwords change. Run rotato guide again when you're online."
+        )
+    elif not check_breaches:
+        notices.append(
+            "The breach check was off for this run"
+            + (" (offline)" if offline else "")
+            + ", so it didn't look for passwords in known breaches. Earlier breach findings stay until those "
+            "passwords change." + (" Run rotato guide without --offline to include it." if offline else "")
+        )
+    if directory_empty:
+        notices.append(
+            "Second-factor data isn't available yet, so this page can't suggest where to add passkeys or "
+            "authenticator apps. Run rotato guide once while online to download it."
+        )
+    return notices
+
+
+def _guide_summary(
+    plan: guide.Guide, *, breach_checked: bool, link_counts: tuple[int, int] | None, sites_status: str
+) -> list[str]:
+    p = plan.progress
+    to_change = len(plan.change) + len(plan.finish)
+    title, lede, finished = guide.headline(plan)
+    lines = [f"{title}. {lede}"]
+    if not p.first_run and p.change_total and not finished:
+        line = f"Since {guide.started_on(p)}: {len(p.change_fixed)} of {p.change_total} risky passwords changed"
+        if p.upgrade_total:
+            line += f", {len(p.upgrade_done)} of {p.upgrade_total} second factors added"
+        lines.append(line + ".")
+    first = (plan.finish or plan.change or [None])[0]
+    if first is not None:
+        why = guide.REASON_TEXT.get(first.reasons[0], "") if first.reasons else ""
+        if first.reasons and first.reasons[0] == "reused":
+            why = f"same password on {first.reuse_count} logins"
+        # Titles come from the vault: drop control characters so a title cannot drive the terminal.
+        label = "".join(ch for ch in first.label if ch.isprintable())[:80]
+        lines.append(f"Next up: {label}" + (f" ({why[:1].lower() + why[1:]})" if why else "") + ".")
+    if plan.upgrade and to_change:
+        lines.append(f"Then add a second factor to {guide.plural(len(plan.upgrade), 'login')}.")
+    if breach_checked:
+        found = sum("vulnerable" in e.reasons for e in (*plan.finish, *plan.change))
+        lines.append(
+            "Breach check: "
+            + (f"{guide.plural(found, 'password')} found in known breaches. " if found else "no breached passwords. ")
+            + "Only the first 5 characters of each password's hash left this device."
+        )
+    if link_counts and link_counts[0]:
+        checked, missing = link_counts
+        lines.append(
+            f"Change links: checked {guide.plural(checked, 'site')}"
+            + (
+                f"; {missing} {'has' if missing == 1 else 'have'} no shortcut, so "
+                f"{'its card opens' if missing == 1 else 'their cards open'} the site instead."
+                if missing
+                else "."
+            )
+        )
+    lines.extend(f"Note: {n}" for n in plan.notices)
+    lines.append(f"Second-factor data: {sites_status}.")
+    return lines
 
 
 def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
@@ -524,6 +645,11 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         raise ValueError(
             "--offline makes no network requests. Drop --check-breaches, --check-links or --refresh-directory."
         )
+    check_breaches = not args.offline if args.check_breaches is None else args.check_breaches
+    check_links = not args.offline if args.check_links is None else args.check_links
+    open_page = _interactive() if args.open is None else args.open
+    if args.account:
+        args.op_account = args.account.strip()
     state_dir = Path(args.state_dir).expanduser().resolve()
     progress_path = state_dir / "guide.json"
     page = Path(args.output).expanduser().resolve() if args.output else state_dir / "guide.html"
@@ -537,23 +663,39 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     snapshot = None if args.restart else guide.load_snapshot(progress_path)
     sites = site_directory.load(state_dir / "directory", offline=args.offline, refresh=args.refresh_directory)
 
-    vault = _build_vault(args, cfg, dry_run=True)
+    breach_failure = ""
+
+    def breach_check(digests: set[str]) -> set[str]:
+        # A failed lookup must not cost the whole scan: plan from the vault and say what was skipped.
+        nonlocal breach_failure
+        try:
+            return pwned.check(digests)
+        except pwned.PwnedCheckError as exc:
+            breach_failure = str(exc)
+            return set()
+
     try:
-        summary = vault.discover_reused_logins(
-            vaults=tuple(args.vault or ()),
-            extra_denied_domains=_merge_denied(cfg, args.deny_domain),
-            include_all_in_scope=True,
-            breach_check=pwned.check if args.check_breaches else None,
-        )
-    finally:
-        vault.close()
+        vault = _build_vault(args, cfg, dry_run=True)
+        try:
+            summary = vault.discover_reused_logins(
+                vaults=tuple(args.vault or ()),
+                extra_denied_domains=_merge_denied(cfg, args.deny_domain),
+                include_all_in_scope=True,
+                breach_check=breach_check if check_breaches else None,
+            )
+        finally:
+            vault.close()
+    except OnePasswordError as exc:
+        raise _guide_vault_error(exc) from None
     if not summary.total_logins_scanned:
         raise ValueError("No active Logins scanned. Check vault access and selection.")
+    saved_account = _remember_account(args.account.strip()) if args.account else ""
     try:
         account = guide.account_uuid(resolve_desktop_account(getattr(args, "op_account", None) or cfg.op_account))
     except OnePasswordError:
         account = ""
 
+    breach_checked = check_breaches and not breach_failure
     plan, progress = guide.build(
         summary,
         directory=sites,
@@ -561,36 +703,53 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         scope={"vaults": sorted({v.strip().lower() for v in args.vault or () if v.strip()})},
         breached_sites=breached,
         supplied=supplied,
-        breach_checked=args.check_breaches,
+        breach_checked=breach_checked,
         account=account,
     )
-    if args.check_links:
+    if breach_failure:
+        plan.breach_status = "lookup failed this run"
+    plan.notices = _guide_notices(
+        offline=args.offline,
+        check_breaches=check_breaches,
+        breach_failure=breach_failure,
+        directory_empty=sites.empty,
+    )
+    link_counts = None
+    if check_links:
         hosts = {e.host for e in (*plan.finish, *plan.change) if e.linkable}
-        guide.attach_links(plan, guide.check_change_links(hosts, denied=_merge_denied(cfg, args.deny_domain)))
+        links_path = state_dir / "links.json"
+        now = datetime.now().astimezone()
+        cache = guide.load_link_cache(links_path, now)
+        known = {h: cache[h]["works"] for h in hosts if h in cache}
+        probed = guide.check_change_links(hosts - known.keys(), denied=_merge_denied(cfg, args.deny_domain))
+        stamp = now.isoformat(timespec="seconds")
+        cache.update({h: {"works": v, "checked_at": stamp} for h, v in probed.items() if v is not None})
+        if hosts:
+            _save_private(links_path, json.dumps(cache, indent=2, sort_keys=True))
+        status = {**known, **probed}
+        guide.attach_links(plan, status)
+        link_counts = (len(hosts), sum(v is False for v in status.values()))
     _save_private(page, guide.render(plan))
     _save_private(progress_path, json.dumps(progress, indent=2, sort_keys=True))
 
-    to_change = len(plan.change) + len(plan.finish)
-    urgent = sum(e.tier <= 1 for e in plan.change)
-    p = plan.progress
-    lines = [
-        f"{to_change} password{'s' if to_change != 1 else ''} to change"
-        + (f" ({urgent} urgent)" if urgent else "")
-        + f". {len(plan.upgrade)} more login{'s' if len(plan.upgrade) != 1 else ''} can add a second factor.",
-    ]
-    if snapshot is not None and p.change_total:
-        lines.append(f"Fixed since you started: {len(p.change_fixed)} of {p.change_total} (confirmed by this scan).")
-    if args.check_breaches:
-        lines.append("Breach check: done (k-anonymity: 5 characters of each hash left this device).")
-    else:
-        lines.append("Breach check: off. Add --check-breaches to check passwords against Have I Been Pwned.")
-    lines.append(f"Second-factor data: {sites.status}.")
-    lines.append(f"Private guide: {page.as_uri()}")
-    print("\n".join(lines))
-    if args.open:
+    lines = _guide_summary(plan, breach_checked=breach_checked, link_counts=link_counts, sites_status=sites.status)
+    opened = False
+    if open_page:
         import webbrowser
 
-        webbrowser.open(page.as_uri())
+        opened = webbrowser.open(page.as_uri())
+    lines.append(f"Your guide: {page.as_uri()}" + (" (opened in your browser)" if opened else ""))
+    if plan.change or plan.finish:
+        lines.append("Work down the page, then run `rotato guide` again. It re-scans the vault to confirm each fix.")
+    elif plan.upgrade:
+        lines.append("Run `rotato guide` again after adding second factors to see them confirmed.")
+    else:
+        lines.append("Run `rotato guide` again after the next breach news. To start a fresh plan, add --restart.")
+    if saved_account:
+        lines.append(saved_account)
+    print("\n".join(lines))
+    p = plan.progress
+    to_change = len(plan.change) + len(plan.finish)
     _emit_result(
         {
             "command": "guide",
@@ -598,7 +757,7 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
             "counts": {
                 "scanned": plan.scanned,
                 "change": to_change,
-                "urgent": urgent,
+                "urgent": sum(e.tier <= 1 for e in plan.change),
                 "upgrade": len(plan.upgrade),
                 "fixed": len(p.change_fixed),
                 "baseline": p.change_total,
@@ -1182,9 +1341,15 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
         "guide",
         help="Private step-by-step plan: change risky passwords and add MFA or passkeys yourself",
         description=(
-            "Scan the vault and write a private page that puts the riskiest logins first and links each one to "
-            "its change-password page. You make each change in your own browser. Run again to confirm what is "
-            "fixed. Reads the vault only: no browser automation and no vault changes."
+            "Scan your 1Password vault and write a private page that lists the passwords to change, most urgent "
+            "first, each linked to the site's change-password page. You make each change in your own browser. "
+            "Run it again to confirm what is fixed. Rotato reads the vault only: it never signs in to a site and "
+            "never changes the vault."
+        ),
+        epilog=(
+            "By default Rotato checks passwords against Have I Been Pwned (only the first 5 characters of each "
+            "SHA-1 hash leave this device), checks which change-password links work, and opens the page when run "
+            "in a terminal. 1Password must be unlocked, with Settings > Developer > Integrate with other apps on."
         ),
     )
     p_guide.add_argument(
@@ -1194,28 +1359,42 @@ def build_parser(cfg: RotatoConfig | None = None) -> argparse.ArgumentParser:
         help="A site that reported a breach. It and every login sharing its password go first (repeatable)",
     )
     p_guide.add_argument(
+        "--account",
+        metavar="NAME",
+        help="The 1Password account to read: its name in the 1Password sidebar or its sign-in address. "
+        "Remembered for next time",
+    )
+    p_guide.add_argument(
         "--check-breaches",
-        action="store_true",
-        help="Check passwords against Have I Been Pwned. Only 5 characters of each SHA-1 hash leave this device",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Check passwords against Have I Been Pwned (default: on unless --offline)",
     )
     p_guide.add_argument(
         "--check-links",
-        action="store_true",
-        help="Ask each site you need to fix whether its change-password link works (anonymous requests)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Check which sites support the standard change-password link, with anonymous requests. Results are "
+        "kept for 2 weeks (default: on unless --offline)",
     )
-    p_guide.add_argument("--vault", action="append", help="Limit to these vault names or IDs (repeatable)")
-    p_guide.add_argument("--deny-domain", action="append", help="Additional domain suffix to treat as excluded")
-    p_guide.add_argument("--findings", help="Local JSON list of vault_id, item_id and Watchtower findings")
-    p_guide.add_argument("--output", help="Private HTML page (default: STATE_DIR/guide.html)")
-    p_guide.add_argument("--open", action="store_true", help="Open the page in your browser")
+    p_guide.add_argument(
+        "--open",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Open the page in your browser (default: on when run in a terminal)",
+    )
     p_guide.add_argument(
         "--offline", action="store_true", help="Make no network requests. Uses cached second-factor data if any"
     )
     p_guide.add_argument(
-        "--refresh-directory", action="store_true", help="Download second-factor data even if the cache is fresh"
-    )
-    p_guide.add_argument(
         "--restart", action="store_true", help="Forget earlier progress and breached-site reports and start again"
+    )
+    p_guide.add_argument("--vault", action="append", help="Limit to these vault names or IDs (repeatable)")
+    p_guide.add_argument("--output", help="Private HTML page (default: STATE_DIR/guide.html)")
+    p_guide.add_argument("--deny-domain", action="append", help="Additional domain suffix to treat as excluded")
+    p_guide.add_argument("--findings", help="Local JSON list of vault_id, item_id and Watchtower findings")
+    p_guide.add_argument(
+        "--refresh-directory", action="store_true", help="Download second-factor data even if the cache is fresh"
     )
     p_guide.set_defaults(func=cmd_guide)
 
@@ -1407,10 +1586,15 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         _emit_result({"command": args.command, "ok": False, "summary": "Interrupted. Progress is saved; run again."})
         return EXIT_HALTED
-    except Exception as exc:  # noqa: BLE001 - the operator gets one readable line, not a traceback
-        message = str(exc).splitlines()[0][:300] if str(exc) else type(exc).__name__
-        print(f"ERROR {type(exc).__name__}: {message}", file=sys.stderr)
-        _emit_result({"command": args.command, "ok": False, "summary": f"Failed to start: {message}"})
+    except Exception as exc:  # noqa: BLE001 - the operator gets readable lines, not a traceback
+        lines = [line for line in str(exc).splitlines() if line.strip()][:4] or [type(exc).__name__]
+        message = lines[0][:300]
+        if isinstance(exc, (ValueError, OnePasswordError, pwned.PwnedCheckError, RunLockError)):
+            # Expected problems the person can fix: say what to do, without Python class names.
+            print("rotato: " + "\n".join(line[:400] for line in lines), file=sys.stderr)
+        else:
+            print(f"ERROR {type(exc).__name__}: {message}", file=sys.stderr)
+        _emit_result({"command": args.command, "ok": False, "summary": f"Failed: {message}"})
         return EXIT_CRASH
 
 

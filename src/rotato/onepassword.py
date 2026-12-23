@@ -69,6 +69,22 @@ class OnePasswordError(VaultError):
     """Raised when 1Password SDK calls fail (never includes raw secrets in message)."""
 
 
+class NoAccountError(OnePasswordError):
+    """No 1Password account name or UUID could be found for DesktopAuth."""
+
+
+class SdkMissingError(OnePasswordError):
+    """The optional onepassword-sdk package is not installed."""
+
+
+class DesktopAuthError(OnePasswordError):
+    """The 1Password desktop app refused, did not answer, or is locked."""
+
+    def __init__(self, message: str, detail: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail  # sanitised reason from the SDK, for display
+
+
 def resolve_desktop_account(explicit: str | None = None) -> str:
     """Resolve the 1Password Desktop account name or UUID for DesktopAuth IPC."""
     if explicit and explicit.strip():
@@ -102,7 +118,7 @@ def resolve_desktop_account(explicit: str | None = None) -> str:
                         return uuid
         except Exception:  # noqa: BLE001
             pass
-    raise OnePasswordError(
+    raise NoAccountError(
         "No 1Password Desktop account configured. Set OP_ACCOUNT / ROTATO_OP_ACCOUNT or pass --op-account "
         "with the account name shown in the 1Password desktop sidebar (or its account UUID)."
     )
@@ -149,9 +165,10 @@ class _AsyncSdkBridge:
             return future.result(timeout=timeout_s)
         except TimeoutError:
             future.cancel()
-            raise OnePasswordError(
+            raise DesktopAuthError(
                 f"1Password DesktopAuth request timed out after {int(timeout_s)}s "
-                "(check whether 1Password Desktop is unlocked or awaiting approval)"
+                "(check whether 1Password Desktop is unlocked or awaiting approval)",
+                f"no answer within {int(timeout_s)} seconds; it may be waiting for your approval",
             ) from None
 
     async def _get_client(self) -> Any:
@@ -160,7 +177,7 @@ class _AsyncSdkBridge:
         try:
             from onepassword import Client, DesktopAuth
         except ImportError as exc:
-            raise OnePasswordError(
+            raise SdkMissingError(
                 "onepassword-sdk is not installed. Install with `uv sync --extra onepassword` "
                 "or `pip install 'rotato[onepassword]'`."
             ) from exc
@@ -173,9 +190,10 @@ class _AsyncSdkBridge:
             )
         except Exception as exc:  # noqa: BLE001
             detail = _safe_op_error(str(exc))
-            raise OnePasswordError(
+            raise DesktopAuthError(
                 f"1Password DesktopAuth failed ({detail}). "
-                "Verify 1Password Desktop is unlocked and Developer -> Integrate with other apps is enabled."
+                "Verify 1Password Desktop is unlocked and Developer -> Integrate with other apps is enabled.",
+                detail,
             ) from None
         return self._client
 
@@ -835,8 +853,10 @@ class OnePasswordAdapter:
 
 __all__ = [
     "ACCOUNT_CONFIG_PATH",
+    "DesktopAuthError",
     "DiscoverySummary",
     "MIN_PASSWORD_LENGTH",
+    "NoAccountError",
     "OnePasswordAdapter",
     "OnePasswordError",
     "PREVIOUS_FIELD_LABEL",
@@ -846,6 +866,7 @@ __all__ = [
     "STAGED_AT_FIELD_LABEL",
     "STAGED_FIELD_LABEL",
     "STAGED_TOTP_FIELD_LABEL",
+    "SdkMissingError",
     "UNUSED_FIELD_LABEL",
     "VaultRecord",
     "generate_strong_password",

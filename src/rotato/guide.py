@@ -18,7 +18,7 @@ import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any, Callable
@@ -113,6 +113,7 @@ class Guide:
     directory_status: str
     breach_status: str
     run_id: str
+    notices: list[str] = field(default_factory=list)  # what this run could not check, shown at the top
 
 
 def _when(moment: datetime) -> str:
@@ -204,7 +205,8 @@ def _notes(item: AuditLogin, signals: set[str], reasons: set[str]) -> tuple[str,
         notes.append(
             "Rotato does not link to this address (local, private or excluded). Change it where it is managed."
         )
-    if "unsecured" in signals:
+    if "unsecured" in signals and item.host and item.in_scope:
+        # Local and private addresses (a router at 192.168.1.1) usually have no https:// version.
         notes.append("The saved address starts with http://. Update it to https:// when you save the new password.")
     if "incomplete" in signals:
         notes.append("1Password marks this login as incomplete. Check the username and website first.")
@@ -492,7 +494,8 @@ def check_change_links(
             if status is None:
                 return host, None
             if not 200 <= status < 300:
-                return host, False if 400 <= status < 500 else None
+                # Only "not found" means no shortcut. 401, 403 and 429 are usually bot walls: inconclusive.
+                return host, False if status in {404, 410} else None
             control = _final_status(session, f"https://{host}{NOT_200_PROBE}", denied=denied, resolve=resolve)
             return host, True if control is not None and not 200 <= control < 300 else None
         except requests.RequestException:
@@ -510,6 +513,26 @@ def attach_links(guide: Guide, status: dict[str, bool | None]) -> None:
             entry.change_link = status.get(entry.host)
 
 
+LINK_CACHE_DAYS = 14
+
+
+def load_link_cache(path: Path, now: datetime) -> dict[str, dict[str, Any]]:
+    """Definite change-link results from the last two weeks, keyed by host. Anything unreadable is ignored."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    fresh: dict[str, dict[str, Any]] = {}
+    for host, entry in data.items() if isinstance(data, dict) else ():
+        try:
+            checked = datetime.fromisoformat(entry["checked_at"])
+            if isinstance(entry["works"], bool) and timedelta(0) <= now - checked < timedelta(days=LINK_CACHE_DAYS):
+                fresh[str(host)] = {"works": entry["works"], "checked_at": entry["checked_at"]}
+        except (TypeError, KeyError, ValueError):
+            continue
+    return fresh
+
+
 # -- private HTML page -------------------------------------------------------------------------------
 
 REASON_TEXT = {
@@ -524,57 +547,102 @@ REASON_TEXT = {
 SCRIPT = """
 const key = 'rotato-guide-' + document.body.dataset.run;
 const boxes = [...document.querySelectorAll('article input[type=checkbox]')];
-let saved = {};
+const hide = document.querySelector('#hide');
 const warn = document.querySelector('#storage');
-try { saved = JSON.parse(localStorage.getItem(key) || '{}'); warn.hidden = true; } catch { warn.hidden = false; }
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(key) || '{}') || {}; warn.hidden = true; } catch { warn.hidden = false; }
+function store() {
+  try { localStorage.setItem(key, JSON.stringify(saved)); warn.hidden = true; } catch { warn.hidden = false; }
+}
 function paint() {
   for (const box of boxes) box.closest('article').classList.toggle('ticked', box.checked);
-  for (const section of document.querySelectorAll('section[data-count]')) {
-    const all = section.querySelectorAll('article input[type=checkbox]');
+  for (const scope of document.querySelectorAll('[data-count]')) {
+    const all = scope.querySelectorAll('article input[type=checkbox]');
     const done = [...all].filter(b => b.checked).length;
-    section.querySelector('.ticks').textContent = done ? done + ' of ' + all.length + ' ticked' : '';
+    const out = scope.querySelector(':scope > h2 .ticks, :scope > .group-title .ticks');
+    if (out) out.textContent = done ? done + ' of ' + all.length + ' ticked' : '';
   }
+  if (hide) document.body.classList.toggle('hide-ticked', hide.checked);
 }
 for (const box of boxes) box.checked = !!saved[box.closest('article').dataset.key];
+if (hide) hide.checked = !!saved['#hide'];
 document.addEventListener('change', event => {
   const box = event.target;
-  if (!box.matches('article input[type=checkbox]')) return;
-  const id = box.closest('article').dataset.key;
-  if (box.checked) saved[id] = 1; else delete saved[id];
-  try { localStorage.setItem(key, JSON.stringify(saved)); warn.hidden = true; } catch { warn.hidden = false; }
+  if (hide && box === hide) {
+    if (hide.checked) saved['#hide'] = 1; else delete saved['#hide'];
+  } else if (box.matches('article input[type=checkbox]')) {
+    const id = box.closest('article').dataset.key;
+    if (box.checked) saved[id] = 1; else delete saved[id];
+  } else return;
+  store();
   paint();
-});
-document.querySelector('#hide').addEventListener('change', event => {
-  document.body.classList.toggle('hide-ticked', event.target.checked);
 });
 paint();
 """
 
 STYLE = """
-:root{--ink:#1b2a33;--muted:#5a6b75;--line:#d8e0e4;--bg:#f7f9fa;--card:#fff;--hot:#a3261b;--hotbg:#fdecea;
---warm:#8a5300;--warmbg:#fff4e0;--ok:#1f6f43;--okbg:#e6f4ec;--link:#0b5cad}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
-main{max-width:860px;margin:auto;padding:24px 20px 64px}h1{font-size:1.9rem;margin:.2em 0}
-h2{font-size:1.25rem;margin:2.2em 0 .3em}h3{font-size:1rem;margin:1.4em 0 .4em;color:var(--muted);font-weight:600}
-.meta,.lede{color:var(--muted)}.meta{font-size:.9rem}
-.bar{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:16px 0}
-progress{width:100%;height:10px;accent-color:var(--ok)}ol{padding-left:1.3em}ol li{margin:.3em 0}
-article{display:flex;gap:14px;background:var(--card);border:1px solid var(--line);border-radius:10px;
-padding:14px 16px;margin:10px 0}article.ticked{opacity:.55}body.hide-ticked article.ticked{display:none}
-article .done{display:flex;flex-direction:column;align-items:center;font-size:.75rem;color:var(--muted);gap:2px}
-article .done input{width:22px;height:22px;accent-color:var(--ok)}.body{flex:1;min-width:0}
-h4{margin:0;font-size:1.05rem;overflow-wrap:anywhere}.domain{font-weight:400;color:var(--muted);font-size:.9rem}
-.chips{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:6px}.chip{font-size:.8rem;padding:2px 8px;border-radius:99px;
-background:var(--warmbg);color:var(--warm)}.chip.hot{background:var(--hotbg);color:var(--hot)}
-.chip.ok{background:var(--okbg);color:var(--ok)}.actions{margin:10px 0 0;display:flex;flex-wrap:wrap;gap:8px 14px;
-align-items:center}a{color:var(--link)}.btn{background:var(--link);color:#fff;text-decoration:none;
-padding:6px 12px;border-radius:6px;font-weight:600}.btn:focus-visible,a:focus-visible{outline:3px solid #f2b705}
-.extra,.note{margin:8px 0 0;font-size:.9rem}.note{color:var(--muted)}.group{border-left:3px solid var(--line);
-padding-left:12px}code{background:#eef2f4;padding:1px 5px;border-radius:4px}footer{margin-top:3em;font-size:.85rem;
-color:var(--muted)}.fixed li{margin:.2em 0}aside{color:var(--hot)}label.toggle{font-size:.9rem;color:var(--muted)}
-.ticks{font-weight:400;font-size:.95rem;color:var(--muted)}.ticks:not(:empty)::before{content:"· "}
-@media print{.btn{color:var(--link);background:none;padding:0}article{break-inside:avoid}}
+:root{--ink:#17242b;--muted:#53646d;--line:#d9e1e5;--bg:#f4f6f7;--card:#fff;--group:#e9eef1;--hot:#a3261b;
+--hotbg:#fdecea;--warm:#835000;--warmbg:#fff3dc;--warmline:#d99a2b;--calm:#4f8fcc;--ok:#1d6b40;--okbg:#e3f2e8;
+--link:#0b5cad;--btn:#0b5cad;--btnhover:#094c8f;--shadow:0 1px 2px rgba(16,32,40,.06);color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--ink:#e4ecef;--muted:#9fb0b8;--line:#2b3940;--bg:#0f161a;--card:#172126;
+--group:#131c20;--hot:#ff8f80;--hotbg:#3b1e1b;--warm:#f1b860;--warmbg:#33270f;--warmline:#b98226;--calm:#6aa6dd;
+--ok:#6fd39a;--okbg:#14301f;--link:#80b9ff;--btn:#1f6fcf;--btnhover:#2a7de0;--shadow:none}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:820px;margin:auto;padding:28px 20px 64px}
+.meta{color:var(--muted);font-size:.88rem;margin:0}h1{font-size:2rem;line-height:1.2;margin:.3em 0 .2em;
+letter-spacing:-.01em}.lede{color:var(--muted);margin:.2em 0 0;font-size:1.05rem}
+.hero{display:flex;gap:14px;align-items:center}.hero svg{flex:none}
+.notice{background:var(--warmbg);color:var(--warm);border-radius:10px;padding:10px 14px;margin:14px 0 0;
+font-size:.95rem}.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;
+margin:18px 0;box-shadow:var(--shadow)}.meters{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+gap:14px 28px}.meter strong{font-size:1.35rem;display:block;line-height:1.3}.meter span{color:var(--muted);
+font-size:.9rem}progress{display:block;width:100%;height:8px;accent-color:var(--ok);margin-top:6px}
+details.how summary{cursor:pointer;font-weight:600}details.how ol{margin:.6em 0 0;padding-left:1.3em}
+details.how li{margin:.35em 0}details.how p{margin:.6em 0 0;color:var(--muted);font-size:.93rem}
+.toolbar{display:flex;justify-content:flex-end;margin:10px 0 -10px}label.toggle{font-size:.9rem;color:var(--muted);
+display:inline-flex;gap:8px;align-items:center;cursor:pointer}h2{font-size:1.3rem;margin:1.9em 0 .15em}
+section>.lede{margin-bottom:.5em;font-size:1rem}.ticks{font-weight:400;font-size:.95rem;color:var(--muted)}
+.ticks:not(:empty)::before{content:"· "}
+article{display:flex;gap:14px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--line);
+border-radius:10px;padding:14px 16px;margin:10px 0;box-shadow:var(--shadow)}article.hot{border-left-color:var(--hot)}
+article.warm{border-left-color:var(--warmline)}article.calm{border-left-color:var(--calm)}
+article.ticked{opacity:.55}body.hide-ticked article.ticked{display:none}
+body.hide-ticked .group:not(:has(article:not(.ticked))){display:none}
+.done{display:flex;flex-direction:column;align-items:center;font-size:.75rem;color:var(--muted);gap:3px;
+padding-top:2px;cursor:pointer}.done input{width:22px;height:22px;margin:0;accent-color:var(--ok);cursor:pointer}
+.body{flex:1;min-width:0}h3{margin:0;font-size:1.08rem;overflow-wrap:anywhere}.domain{font-weight:400;
+color:var(--muted);font-size:.9rem}.chips{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:6px}.chip{font-size:.8rem;
+padding:2px 9px;border-radius:99px;background:var(--warmbg);color:var(--warm)}.chip.hot{background:var(--hotbg);
+color:var(--hot)}.chip.ok{background:var(--okbg);color:var(--ok)}.actions{margin:10px 0 0;display:flex;
+flex-wrap:wrap;gap:8px 16px;align-items:center}a{color:var(--link)}.btn{display:inline-block;
+background:var(--btn);color:#fff;text-decoration:none;padding:7px 14px;border-radius:7px;font-weight:600}
+.btn:hover{background:var(--btnhover)}
+:focus-visible{outline:3px solid #f2b705;outline-offset:2px}.extra,.note{margin:8px 0 0;font-size:.92rem}
+.note{color:var(--muted)}.group{background:var(--group);border-radius:12px;padding:10px 12px 2px;margin:14px 0}
+.group-title{margin:0 0 2px;font-weight:600;font-size:.95rem}code{background:var(--group);padding:1px 5px;
+border-radius:4px}ul.fixed{list-style:none;padding:0;margin:.6em 0 0}ul.fixed li{display:flex;flex-wrap:wrap;
+gap:4px 10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}ul.fixed li:last-child{border:0}
+.check{color:var(--ok);font-weight:700}ul.next{margin:.4em 0 0;padding-left:1.2em}ul.next li{margin:.3em 0}
+footer{margin-top:3em;font-size:.85rem;color:var(--muted)}aside{color:var(--hot)}
+@media (max-width:520px){main{padding:18px 14px 48px}h1{font-size:1.65rem}article{padding:12px;gap:11px}
+.group{padding:8px 8px 1px;margin:12px -4px}.panel{padding:14px}}
+@media print{.btn{color:var(--link);background:none;padding:0}article{break-inside:avoid}.toolbar{display:none}}
 """
+
+CHECK_BADGE = (
+    '<svg width="44" height="44" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" '
+    'fill="#1d6b40"/><path d="M6.8 12.6l3.3 3.3 7.1-7.4" fill="none" stroke="#fff" stroke-width="2.4" '
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+
+
+def plural(count: int, word: str, many: str = "") -> str:
+    return f"{count} {word if count == 1 else many or word + 's'}"
+
+
+def started_on(p: Progress) -> str:
+    """The plan's start date, for example '23 Dec 2026'."""
+    return _when(datetime.fromisoformat(p.started_at)).split(",")[0]
 
 
 def _a(href: str, text: str, *, cls: str = "", new_tab: bool = True, title: str = "") -> str:
@@ -617,9 +685,7 @@ def _upgrade_links(entry: GuideItem, *, lead: str) -> str:
 def _card(entry: GuideItem, *, mode: str) -> str:
     actions = []
     if entry.linkable:
-        if mode == "upgrade":
-            actions.append(_a(entry.site_url, "Open site", cls="btn"))
-        elif entry.change_link is False:
+        if mode == "upgrade" or entry.change_link is False:
             actions.append(_a(entry.site_url, "Open site", cls="btn"))
         else:
             hint = (
@@ -642,17 +708,18 @@ def _card(entry: GuideItem, *, mode: str) -> str:
             "Try signing in with it, then with the saved password, and keep whichever works. Run "
             "rotato report --reasons for the recorded outcome.",
         )
+    tone = "calm" if mode == "upgrade" else "hot" if mode == "finish" or entry.tier <= 1 else "warm"
     body = [
-        f'<h4>{escape(entry.label)} <span class="domain">{escape(entry.domain)}</span></h4>',
+        f'<h3>{escape(entry.label)} <span class="domain">{escape(entry.domain)}</span></h3>',
         _chips(entry) if mode != "upgrade" else "",
         f'<p class="actions">{"".join(actions)}</p>' if actions else "",
         _upgrade_links(entry, lead="Add:" if mode == "upgrade" else "While you're there:"),
         "".join(f'<p class="note">{escape(n)}</p>' for n in notes),
     ]
     return (
-        f'<article data-key="{escape(entry.key, quote=True)}"><label class="done"><input type="checkbox" '
-        f'aria-label="Done: {escape(entry.label, quote=True)}">Done</label><div class="body">{"".join(body)}</div>'
-        "</article>"
+        f'<article class="{tone}" data-key="{escape(entry.key, quote=True)}"><label class="done"><input '
+        f'type="checkbox" aria-label="Done: {escape(entry.label, quote=True)}">Done</label>'
+        f'<div class="body">{"".join(body)}</div></article>'
     )
 
 
@@ -668,8 +735,8 @@ def _change_section(change: list[GuideItem]) -> str:
         if len(group) > 1:
             cards = "".join(_card(e, mode="change") for e in group)
             blocks.append(
-                f'<div class="group"><h3>These {len(group)} logins share one password. '
-                f"Give each its own.</h3>{cards}</div>"
+                f'<div class="group" data-count><p class="group-title">These {len(group)} logins share one '
+                f'password. Give each its own. <span class="ticks"></span></p>{cards}</div>'
             )
         else:
             blocks.append(_card(entry, mode="change"))
@@ -677,21 +744,102 @@ def _change_section(change: list[GuideItem]) -> str:
     return "".join(blocks)
 
 
+def _meters(p: Progress) -> str:
+    meters = []
+    if p.change_total:
+        meters.append(
+            f'<div class="meter"><strong>{len(p.change_fixed)} of {p.change_total}</strong>'
+            f'<span>risky passwords changed</span><progress max="{p.change_total}" '
+            f'value="{len(p.change_fixed)}" aria-label="Passwords changed"></progress></div>'
+        )
+    if p.upgrade_total:
+        meters.append(
+            f'<div class="meter"><strong>{len(p.upgrade_done)} of {p.upgrade_total}</strong>'
+            f'<span>second factors added</span><progress max="{p.upgrade_total}" '
+            f'value="{len(p.upgrade_done)}" aria-label="Second factors added"></progress></div>'
+        )
+    removed = (
+        f'<p class="note">{escape(plural(p.change_removed, "login"))} from the plan left the vault.</p>'
+        if p.change_removed
+        else ""
+    )
+    return f'<div class="panel"><div class="meters">{"".join(meters)}</div>{removed}</div>' if meters else ""
+
+
+def headline(guide: Guide) -> tuple[str, str, bool]:
+    """Title, lede and whether this is the finished state."""
+    p = guide.progress
+    to_change = len(guide.change) + len(guide.finish)
+    urgent = sum(e.tier <= 1 for e in guide.change) + len(guide.finish)
+    started = started_on(p)
+    if to_change and p.first_run:
+        if not urgent:
+            lede = ""
+        elif urgent < to_change:
+            lede = f"{plural(urgent, 'is', 'are')} urgent. "
+        else:
+            lede = "It's urgent. " if to_change == 1 else "All of them are urgent. "
+        return f"Change {plural(to_change, 'password')}", f"{lede}Start at the top: the cards are in order.", False
+    if to_change:
+        done = len(p.change_fixed)
+        lede = (
+            f"{done} done since {started}. Keep going: the next one is at the top."
+            if done
+            else ("The most important are at the top.")
+        )
+        return f"{plural(to_change, 'password')} left to change", lede, False
+    extra = (
+        f" {plural(len(guide.upgrade), 'login')} can still add a second factor for extra protection."
+        if guide.upgrade
+        else ""
+    )
+    if p.change_total and not p.first_run:
+        if guide.upgrade:
+            return "Every risky password is changed", f"Since {started}, all {p.change_total} are done.{extra}", False
+        factors = f" and {plural(len(p.upgrade_done), 'login')} gained a second factor" if p.upgrade_done else ""
+        return (
+            "You're all done",
+            f"All {plural(p.change_total, 'risky password')} from your {started} plan are changed{factors}.",
+            True,
+        )
+    if guide.upgrade:
+        return "Your passwords look good", f"No reused, weak or breached passwords found.{extra}", False
+    return (
+        "Nothing to fix",
+        f"No reused, weak or breached passwords in {plural(guide.scanned, 'login')}, and no missing second "
+        "factors that the directories know about.",
+        not p.first_run,
+    )
+
+
 def render(guide: Guide) -> str:
     digest = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
     p = guide.progress
-    n_change = len(guide.change) + len(guide.finish)
-    headline = f"Change {n_change} password{'s' if n_change != 1 else ''}" if n_change else "No passwords to change"
-    fixed_count = len(p.change_fixed)
-    started = escape(_when(datetime.fromisoformat(p.started_at)))
-    progress = ""
-    if p.change_total and not p.first_run:
-        removed = f" {p.change_removed} more left the vault." if p.change_removed else ""
-        progress = (
-            f'<div class="bar"><strong>{fixed_count} of {p.change_total} fixed</strong> since {started}. '
-            f"Rotato checks this by re-scanning the vault.{removed}"
-            f'<progress max="{p.change_total}" value="{fixed_count}"></progress></div>'
+    title, lede, finished = headline(guide)
+    notices = "".join(f'<p class="notice" role="note">{escape(n, quote=False)}</p>' for n in guide.notices)
+    hero = (
+        f'<div class="hero">{CHECK_BADGE}<div><h1>{escape(title, quote=False)}</h1></div></div>'
+        if finished
+        else f"<h1>{escape(title, quote=False)}</h1>"
+    )
+    meters = "" if p.first_run else _meters(p)
+    has_cards = bool(guide.finish or guide.change or guide.upgrade)
+    how = ""
+    if guide.change or guide.finish:
+        how = (
+            f'<details class="how panel"{" open" if p.first_run else ""}><summary>How to change each password'
+            "</summary><ol><li>Select <strong>Change password</strong>. Sign in if the site asks.</li>"
+            "<li>Let 1Password suggest a new password, submit the form, and choose <strong>Update</strong> when "
+            "1Password offers to save it. 1Password keeps the old password in the item's history.</li>"
+            "<li>Tick <strong>Done</strong> and move to the next card. After a few, run <code>rotato guide</code> "
+            "again: it re-scans the vault and confirms what you fixed.</li></ol><p>Rotato never signs in for you "
+            "and never changes the vault. You make each change in your own browser.</p></details>"
         )
+    toolbar = (
+        '<div class="toolbar"><label class="toggle"><input type="checkbox" id="hide"> Hide ticked items</label></div>'
+        if has_cards
+        else ""
+    )
     sections: list[str] = []
     if guide.finish:
         sections.append(
@@ -713,25 +861,29 @@ def render(guide: Guide) -> str:
             f"keep codes in another app, tag the item <code>Rotato/MFA</code>.</p>"
             f"{''.join(_card(e, mode='upgrade') for e in guide.upgrade)}</section>"
         )
-    done_items = p.change_fixed + [e for e in p.upgrade_done if e not in p.change_fixed]
+    changed = {e.key for e in p.change_fixed}
+    factored = {e.key for e in p.upgrade_done}
+    done_items = sorted({e.key: e for e in (*p.change_fixed, *p.upgrade_done)}.values(), key=lambda e: e.label)
     if done_items:
-        rows = "".join(f"<li>{escape(e.label)} <span class='domain'>{escape(e.domain)}</span></li>" for e in done_items)
+        rows = []
+        for e in done_items:
+            chips = ('<span class="chip ok">Password changed</span>' if e.key in changed else "") + (
+                '<span class="chip ok">Second factor added</span>' if e.key in factored else ""
+            )
+            rows.append(
+                f'<li><span class="check" aria-hidden="true">✓</span><span>{escape(e.label)} '
+                f'<span class="domain">{escape(e.domain)}</span></span>{chips}</li>'
+            )
         sections.append(
             f'<section><h2>Fixed since you started</h2><p class="lede">Confirmed by the latest vault scan.</p>'
-            f'<ul class="fixed">{rows}</ul></section>'
+            f'<ul class="fixed">{"".join(rows)}</ul></section>'
         )
-    if not sections:
-        sections.append("<p>Nothing to do. No reused, short or flagged passwords were found in this scan.</p>")
-    how = ""
-    if guide.change or guide.finish:
-        how = (
-            '<div class="bar"><ol><li>Select <strong>Change password</strong>. Sign in if the site asks.</li>'
-            "<li>Let 1Password suggest a new password, submit the form, and choose <strong>Update</strong> when "
-            "1Password offers to save it. 1Password keeps the old password in the item's history.</li>"
-            "<li>Tick <strong>Done</strong>. After a batch, run <code>rotato guide</code> again to confirm.</li>"
-            "</ol></div>"
+    if finished:
+        sections.append(
+            '<section><h2>What next</h2><ul class="next"><li>Run <code>rotato guide</code> again after the next '
+            "breach news. It remembers this plan.</li><li>To start a fresh plan, run <code>rotato guide --restart"
+            "</code>.</li><li>This page lists your logins. Keep it on this device, or delete it.</li></ul></section>"
         )
-    upgrade_line = f" {len(guide.upgrade)} more can add a second factor." if guide.upgrade else ""
     csp = (
         f"default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}';base-uri 'none';form-action 'none'"
     )
@@ -741,13 +893,11 @@ def render(guide: Guide) -> str:
 <title>Rotato guide</title><style>{STYLE}</style></head>
 <body data-run="{guide.run_id}"><main>
 <p class="meta">Rotato · private to this device · {escape(guide.generated_at)} · {guide.scanned} logins scanned</p>
-<h1>{escape(headline)}</h1>
-<p class="lede">Rotato never signs in for you here. You make each change in your own browser.{escape(upgrade_line)}</p>
-{progress}{how}
-<label class="toggle"><input type="checkbox" id="hide"> Hide ticked items</label>
+{hero}<p class="lede">{escape(lede, quote=False)}</p>{notices}
+{meters}{how}{toolbar}
 <aside id="storage" hidden>This browser cannot save ticks for this file. They will be lost when you close it.</aside>
 {"".join(sections)}
 <footer><p>Second-factor support: {escape(ATTRIBUTION)}, {escape(guide.directory_status)}. Breach data:
 {escape(guide.breach_status)}.</p><p>This page lists your logins and private 1Password item links.
-Keep it on this device. Ticks are saved in this browser only.</p></footer>
+Keep it on this device. Ticks are saved in this browser only; the next scan is what confirms a fix.</p></footer>
 </main><script>{SCRIPT}</script></body></html>"""
