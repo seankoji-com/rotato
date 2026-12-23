@@ -350,7 +350,9 @@ def build(
 
     baseline = snapshot["baseline"] if snapshot else {"change": [], "upgrade": []}
     change_base = set(baseline.get("change", [])) | {e.key for e in (*finish, *change)}
-    upgrade_base = set(baseline.get("upgrade", [])) | {e.key for e in upgrade}
+    # Every login whose card offers a second factor counts, including password cards ("While you're there"),
+    # so a factor added during a password change is credited and the total stays steady from the first run.
+    upgrade_base = set(baseline.get("upgrade", [])) | {e.key for e in (*finish, *change, *upgrade) if e.can_upgrade}
     open_now = {e.key for e in (*finish, *change)}
     started_at = snapshot["started_at"] if snapshot else now.isoformat(timespec="seconds")
     progress = Progress(
@@ -679,7 +681,7 @@ def _upgrade_links(entry: GuideItem, *, lead: str) -> str:
     if s.totp:
         what = "turn on an authenticator app"
         parts.append(_a(s.mfa_docs, what) if s.mfa_docs else escape(what))
-    return f'<p class="extra">{escape(lead)} {" · ".join(parts)}</p>'
+    return f'<p class="extra">{escape(lead, quote=False)} {" · ".join(parts)}</p>'
 
 
 def _card(entry: GuideItem, *, mode: str) -> str:
@@ -828,7 +830,9 @@ def render(guide: Guide) -> str:
     if guide.change or guide.finish:
         how = (
             f'<details class="how panel"{" open" if p.first_run else ""}><summary>How to change each password'
-            "</summary><ol><li>Select <strong>Change password</strong>. Sign in if the site asks.</li>"
+            "</summary><ol><li>Select <strong>Change password</strong>. Where a site has no shortcut, the card "
+            "says <strong>Open site</strong> instead: go to its account or security settings. Sign in if the site "
+            "asks.</li>"
             "<li>Let 1Password suggest a new password, submit the form, and choose <strong>Update</strong> when "
             "1Password offers to save it. 1Password keeps the old password in the item's history.</li>"
             "<li>Tick <strong>Done</strong> and move to the next card. After a few, run <code>rotato guide</code> "
@@ -884,6 +888,15 @@ def render(guide: Guide) -> str:
             "breach news. It remembers this plan.</li><li>To start a fresh plan, run <code>rotato guide --restart"
             "</code>.</li><li>This page lists your logins. Keep it on this device, or delete it.</li></ul></section>"
         )
+    if has_cards:
+        privacy = (
+            "<p>This page lists your logins and private 1Password item links. Keep it on this device. Ticks are "
+            "saved in this browser only; the next scan is what confirms a fix.</p>"
+        )
+    elif done_items and not finished:
+        privacy = "<p>This page lists your logins. Keep it on this device.</p>"
+    else:
+        privacy = ""  # the finished page says this under What next
     csp = (
         f"default-src 'none';style-src 'unsafe-inline';script-src 'sha256-{digest}';base-uri 'none';form-action 'none'"
     )
@@ -898,6 +911,5 @@ def render(guide: Guide) -> str:
 <aside id="storage" hidden>This browser cannot save ticks for this file. They will be lost when you close it.</aside>
 {"".join(sections)}
 <footer><p>Second-factor support: {escape(ATTRIBUTION)}, {escape(guide.directory_status)}. Breach data:
-{escape(guide.breach_status)}.</p><p>This page lists your logins and private 1Password item links.
-Keep it on this device. Ticks are saved in this browser only; the next scan is what confirms a fix.</p></footer>
+{escape(guide.breach_status)}.</p>{privacy}</footer>
 </main><script>{SCRIPT}</script></body></html>"""

@@ -99,6 +99,13 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _status(text: str = "") -> None:
+    """One transient status line on a terminal; empty text clears it. Silent when stderr is not a terminal."""
+    if sys.stderr.isatty():
+        sys.stderr.write("\r\033[K" + text)
+        sys.stderr.flush()
+
+
 def _load_manifest(path: Path) -> list[AccountTarget]:
     data = json.loads(path.read_text(encoding="utf-8"))
     raw_targets = data.get("targets", data) if isinstance(data, dict) else data
@@ -668,11 +675,14 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     def breach_check(digests: set[str]) -> set[str]:
         # A failed lookup must not cost the whole scan: plan from the vault and say what was skipped.
         nonlocal breach_failure
+        _status("Checking passwords against Have I Been Pwned…")
         try:
             return pwned.check(digests)
         except pwned.PwnedCheckError as exc:
             breach_failure = str(exc)
             return set()
+        finally:
+            _status()
 
     try:
         vault = _build_vault(args, cfg, dry_run=True)
@@ -682,8 +692,10 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
                 extra_denied_domains=_merge_denied(cfg, args.deny_domain),
                 include_all_in_scope=True,
                 breach_check=breach_check if check_breaches else None,
+                progress_cb=lambda done, total: _status(f"Reading 1Password: {done} of {total} logins"),
             )
         finally:
+            _status()
             vault.close()
     except OnePasswordError as exc:
         raise _guide_vault_error(exc) from None
@@ -721,7 +733,12 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         now = datetime.now().astimezone()
         cache = guide.load_link_cache(links_path, now)
         known = {h: cache[h]["works"] for h in hosts if h in cache}
-        probed = guide.check_change_links(hosts - known.keys(), denied=_merge_denied(cfg, args.deny_domain))
+        if hosts - known.keys():
+            _status(f"Checking change-password links for {guide.plural(len(hosts - known.keys()), 'site')}…")
+        try:
+            probed = guide.check_change_links(hosts - known.keys(), denied=_merge_denied(cfg, args.deny_domain))
+        finally:
+            _status()
         stamp = now.isoformat(timespec="seconds")
         cache.update({h: {"works": v, "checked_at": stamp} for h, v in probed.items() if v is not None})
         if hosts:

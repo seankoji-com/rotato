@@ -548,6 +548,7 @@ def test_finish_page_and_terminal_output(monkeypatch, state, capsys):
     assert "You're all done" in html and "What next" in html and "rotato guide --restart" in html
     assert 'id="hide"' not in html  # no cards, so no toggle to hide them
     assert "<svg" in html and "Password changed" in html
+    assert "Ticks are saved" not in html and "1Password item links" not in html  # nothing to tick or open here
 
     # A person at a terminal gets the summary without the machine-readable RESULT line.
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
@@ -555,6 +556,34 @@ def test_finish_page_and_terminal_output(monkeypatch, state, capsys):
     monkeypatch.setenv("ROTATO_RESULT", "1")
     cli._emit_result({"ok": True})
     assert capsys.readouterr().out.count("RESULT ") == 1
+
+
+def test_second_factor_added_during_a_password_change_counts(monkeypatch, state, capsys):
+    # delta.example supports an authenticator app, so the password card says "While you're there".
+    items = [login("x", "https://www.delta.example/", "abc12345"), login("y", "https://y.example/", "abc12345")]
+    install(monkeypatch, items)
+    assert run(state, "--offline") == 0
+    capsys.readouterr()
+    assert json.loads((state / "guide.json").read_text())["baseline"]["upgrade"] == ["v:x"]
+    assert "While you're there" in (state / "guide.html").read_text()
+    # One visit: a new password and an authenticator code.
+    items[0].fields[1].value, items[0].version = "Brand-New-Strong-Pass-41", 2
+    items[0].fields.append(totp())
+    assert run(state, "--offline") == 0
+    out = capsys.readouterr().out
+    assert "1 of 2 risky passwords changed, 1 of 1 second factors added" in out
+    fixed = (state / "guide.html").read_text().split("Fixed since you started")[1]
+    row = fixed[fixed.index("x account") :].split("</li>")[0]
+    assert "Password changed" in row and "Second factor added" in row
+
+
+def test_status_line_only_on_a_terminal(monkeypatch, capsys):
+    cli._status("Reading 1Password: 1 of 2 logins")
+    assert capsys.readouterr().err == ""
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    cli._status("Reading 1Password: 1 of 2 logins")
+    cli._status()
+    assert capsys.readouterr().err == "\r\x1b[KReading 1Password: 1 of 2 logins\r\x1b[K"
 
 
 def test_new_login_on_a_declared_breached_site(monkeypatch, state, capsys):
