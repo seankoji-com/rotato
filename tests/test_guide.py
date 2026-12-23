@@ -296,7 +296,7 @@ class FakeResponse:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise requests.HTTPError(str(self.status_code))
+            raise requests.HTTPError(str(self.status_code), response=self)  # as requests itself does
 
     def iter_content(self, _size):
         yield self._body
@@ -493,15 +493,30 @@ def test_failed_breach_lookup_still_writes_the_plan(monkeypatch, state, capsys):
     install(monkeypatch, [login("a", "https://a.example/", "abc12345")])
 
     def down(_digests):
-        raise pwned.PwnedCheckError("Pwned Passwords lookup failed (ConnectionError)")
+        raise pwned.PwnedCheckError("Pwned Passwords lookup failed (HTTP 503)")
 
     monkeypatch.setattr(pwned, "check", down)
     assert run(state, "--no-check-links") == 0
     out = capsys.readouterr().out
     assert result(out)["counts"]["change"] == 1
     html = (state / "guide.html").read_text()
-    assert "Couldn't reach Have I Been Pwned" in html and "lookup failed this run" in html
-    assert "Couldn't reach Have I Been Pwned" in out
+    notice = "The breach check didn't finish: Pwned Passwords lookup failed (HTTP 503)"
+    assert notice in html and "lookup failed this run" in html and notice in out
+
+
+def test_breach_lookup_errors_keep_their_cause():
+    class Unavailable:
+        def get(self, *a, **kw):
+            return FakeResponse(status=503)
+
+    class Slow:
+        def get(self, *a, **kw):
+            raise requests.Timeout("slow")
+
+    for session, cause in ((Unavailable, "HTTP 503"), (Slow, "Timeout")):
+        with pytest.raises(pwned.PwnedCheckError, match=cause) as caught:
+            pwned.check({DIGEST["password"]}, session_factory=session)
+        assert isinstance(caught.value.__cause__, requests.RequestException)
 
 
 def test_vault_errors_say_what_to_do(monkeypatch, state, capsys, tmp_path):
@@ -524,7 +539,10 @@ def test_vault_errors_say_what_to_do(monkeypatch, state, capsys, tmp_path):
     err = capsys.readouterr().err
     assert "Unlock the 1Password app" in err and "1Password said: connection was refused" in err
 
-    # An account named once is remembered privately for the next run.
+    # An account named once is remembered privately for the next run. Isolate from this machine's own config.
+    for name in ("OP_ACCOUNT", "ROTATO_OP_ACCOUNT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ROTATO_CONFIG", str(tmp_path / "no-config.toml"))
     saved = tmp_path / "config" / "op-account"
     monkeypatch.setattr(onepassword, "ACCOUNT_CONFIG_PATH", saved)
     install(monkeypatch, [login("a", "https://a.example/", "abc12345")])
@@ -533,6 +551,25 @@ def test_vault_errors_say_what_to_do(monkeypatch, state, capsys, tmp_path):
     assert "Saved 'Personal' as your 1Password account" in capsys.readouterr().out
     assert run(state, "--offline", "--account", "Personal") == 0
     assert "Saved" not in capsys.readouterr().out
+
+    # A blank name is refused before anything runs, and never overwrites the saved account.
+    assert run(state, "--offline", "--account", "   ") == 1
+    assert "--account needs a name" in capsys.readouterr().err and saved.read_text() == "Personal\n"
+
+    # OP_ACCOUNT (or the config) wins over the saved file, so Rotato does not claim to have saved anything.
+    monkeypatch.setenv("OP_ACCOUNT", "Work")
+    assert run(state, "--offline", "--account", "Family") == 0
+    assert "still chooses the account on later runs" in capsys.readouterr().out
+    assert saved.read_text() == "Personal\n"
+    monkeypatch.delenv("OP_ACCOUNT")
+
+    # Saving is a convenience: an unwritable location is reported and the plan is still written.
+    (tmp_path / "blocker").write_text("a file where a directory should be")
+    monkeypatch.setattr(onepassword, "ACCOUNT_CONFIG_PATH", tmp_path / "blocker" / "op-account")
+    (state / "guide.html").unlink()
+    assert run(state, "--offline", "--account", "Family") == 0
+    assert "Couldn't save the account for next time" in capsys.readouterr().out
+    assert (state / "guide.html").exists()
 
 
 def test_finish_page_and_terminal_output(monkeypatch, state, capsys):
@@ -550,12 +587,25 @@ def test_finish_page_and_terminal_output(monkeypatch, state, capsys):
     assert "<svg" in html and "Password changed" in html
     assert "Ticks are saved" not in html and "1Password item links" not in html  # nothing to tick or open here
 
-    # A person at a terminal gets the summary without the machine-readable RESULT line.
+    # A person at a terminal gets the guide's summary without the machine-readable RESULT line. Other commands
+    # keep it everywhere: for some (watchtower --links-only) it is the only output.
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    cli._emit_result({"ok": True}, human_on_tty=True)
+    assert capsys.readouterr().out == ""
     cli._emit_result({"ok": True})
     monkeypatch.setenv("ROTATO_RESULT", "1")
-    cli._emit_result({"ok": True})
-    assert capsys.readouterr().out.count("RESULT ") == 1
+    cli._emit_result({"ok": True}, human_on_tty=True)
+    assert capsys.readouterr().out.count("RESULT ") == 2
+    monkeypatch.delenv("ROTATO_RESULT")
+
+    # Ctrl-C during the guide says what happened in words; other commands keep their RESULT line.
+    def interrupted(*_a, **_kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_build_vault", interrupted)
+    assert run(state, "--offline") == cli.EXIT_HALTED
+    captured = capsys.readouterr()
+    assert "Interrupted. Progress is saved" in captured.err and "RESULT" not in captured.out
 
 
 def test_second_factor_added_during_a_password_change_counts(monkeypatch, state, capsys):

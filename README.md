@@ -32,7 +32,7 @@ The page lists:
 
 For each password:
 
-1. Select **Change password**. Sign in if the site asks.
+1. Select **Change password**. Where a site has no shortcut, the card says **Open site** instead: go to its account or security settings. Sign in if the site asks.
 2. Let 1Password suggest a new password, submit the form, and choose **Update** when 1Password offers to save it. 1Password keeps the old password in the item's history.
 3. Tick **Done** and move to the next card. After a few, run `rotato guide` again.
 
@@ -46,7 +46,7 @@ For each password:
 | `--restart` | Forgets progress and breached-site reports and starts a new plan. |
 | `--vault NAME` | Limits the scan. Keep the same selection between runs. |
 
-If the breach check can't reach Have I Been Pwned, Rotato still writes the plan and says at the top of the page that this run didn't check for breached passwords. When output goes to a pipe or file, the last line is a `RESULT` JSON summary for scripts. Set `ROTATO_RESULT=1` to print it in a terminal too.
+If the breach check fails, for example because Have I Been Pwned can't be reached, Rotato still writes the plan and says at the top of the page why this run didn't check for breached passwords. When `rotato guide` writes to a pipe or file, its last line is a `RESULT` JSON summary for scripts. In a terminal it leaves that line out unless `ROTATO_RESULT=1` is set.
 
 Rotato can see TOTP codes and passkeys stored in 1Password. If you keep codes in another app, tag the item `Rotato/MFA` so Rotato stops suggesting it. The page contains item titles, domains and private item links. `guide.json` holds item IDs and versions, the sites you named as breached, and progress. `links.json` holds the change-link results for each site. None of these files contains passwords, usernames or anything derived from a password. Keep them on your device.
 

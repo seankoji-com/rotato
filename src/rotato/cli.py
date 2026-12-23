@@ -84,13 +84,14 @@ STATE_ADVICE: dict[str, str] = {
 }
 
 
-def _emit_result(payload: dict[str, Any]) -> None:
+def _emit_result(payload: dict[str, Any], *, human_on_tty: bool = False) -> None:
     """Last stdout line, machine-readable. The TUI and scripts read this instead of the exit code.
 
-    Printed when stdout is a pipe or file (the TUI, scripts and tests) or when ROTATO_RESULT=1. A person
-    reading a terminal gets the human summary only.
+    Commands whose human output already says everything pass `human_on_tty`: they skip the line when stdout
+    is a terminal, unless ROTATO_RESULT=1. Pipes and files (the TUI, scripts, tests) always get it. Other
+    commands print it everywhere, because for some (watchtower --links-only) it is the only output.
     """
-    if sys.stdout.isatty() and os.environ.get("ROTATO_RESULT") != "1":
+    if human_on_tty and sys.stdout.isatty() and os.environ.get("ROTATO_RESULT") != "1":
         return
     print("RESULT " + json.dumps(payload, sort_keys=True), flush=True)
 
@@ -566,16 +567,25 @@ def _guide_vault_error(exc: OnePasswordError) -> Exception:
     return exc
 
 
-def _remember_account(account: str) -> str:
-    """Save an explicitly chosen account name where resolve_desktop_account looks first after the config."""
+def _remember_account(account: str, cfg: RotatoConfig) -> str:
+    """Save an explicitly chosen account for later runs. A convenience: it never fails the run."""
+    if cfg.op_account or os.environ.get("OP_ACCOUNT", "").strip():
+        # Those settings win over the saved file, so saving would not change the next run.
+        return (
+            "Used that account for this run. Your Rotato config or OP_ACCOUNT setting still chooses the account "
+            "on later runs."
+        )
     path = onepassword_module.ACCOUNT_CONFIG_PATH
     try:
         if path.read_text(encoding="utf-8").strip() == account:
             return ""
     except OSError:
         pass
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _save_private(path, account)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _save_private(path, account)
+    except OSError as exc:
+        return f"Couldn't save the account for next time ({exc.strerror or type(exc).__name__}). Pass --account again."
     return f"Saved {account!r} as your 1Password account for next time ({path})."
 
 
@@ -583,8 +593,9 @@ def _guide_notices(*, offline: bool, check_breaches: bool, breach_failure: str, 
     notices = []
     if breach_failure:
         notices.append(
-            "Couldn't reach Have I Been Pwned, so this run didn't look for passwords in known breaches. "
-            "Earlier breach findings stay until those passwords change. Run rotato guide again when you're online."
+            f"The breach check didn't finish: {breach_failure.rstrip('.')}. So this run didn't look for passwords "
+            "in known breaches. Earlier breach findings stay until those passwords change. Run rotato guide again "
+            "later."
         )
     elif not check_breaches:
         notices.append(
@@ -655,8 +666,11 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
     check_breaches = not args.offline if args.check_breaches is None else args.check_breaches
     check_links = not args.offline if args.check_links is None else args.check_links
     open_page = _interactive() if args.open is None else args.open
-    if args.account:
-        args.op_account = args.account.strip()
+    account_name = (args.account or "").strip()
+    if args.account is not None and not account_name:
+        raise ValueError("--account needs a name: the account name shown in the 1Password sidebar.")
+    if account_name:
+        args.op_account = account_name
     state_dir = Path(args.state_dir).expanduser().resolve()
     progress_path = state_dir / "guide.json"
     page = Path(args.output).expanduser().resolve() if args.output else state_dir / "guide.html"
@@ -701,7 +715,7 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
         raise _guide_vault_error(exc) from None
     if not summary.total_logins_scanned:
         raise ValueError("No active Logins scanned. Check vault access and selection.")
-    saved_account = _remember_account(args.account.strip()) if args.account else ""
+    saved_account = _remember_account(account_name, cfg) if account_name else ""
     try:
         account = guide.account_uuid(resolve_desktop_account(getattr(args, "op_account", None) or cfg.op_account))
     except OnePasswordError:
@@ -781,7 +795,8 @@ def cmd_guide(args: argparse.Namespace, cfg: RotatoConfig) -> int:
                 "upgraded": len(p.upgrade_done),
             },
             "summary": lines[0],
-        }
+        },
+        human_on_tty=True,
     )
     return EXIT_OK
 
@@ -1601,7 +1616,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args, cfg))
     except KeyboardInterrupt:
-        _emit_result({"command": args.command, "ok": False, "summary": "Interrupted. Progress is saved; run again."})
+        human = args.command == "guide"
+        if human and sys.stdout.isatty():
+            print("\nInterrupted. Progress is saved; run rotato guide again.", file=sys.stderr)
+        _emit_result(
+            {"command": args.command, "ok": False, "summary": "Interrupted. Progress is saved; run again."},
+            human_on_tty=human,
+        )
         return EXIT_HALTED
     except Exception as exc:  # noqa: BLE001 - the operator gets readable lines, not a traceback
         lines = [line for line in str(exc).splitlines() if line.strip()][:4] or [type(exc).__name__]
@@ -1611,7 +1632,10 @@ def main(argv: list[str] | None = None) -> int:
             print("rotato: " + "\n".join(line[:400] for line in lines), file=sys.stderr)
         else:
             print(f"ERROR {type(exc).__name__}: {message}", file=sys.stderr)
-        _emit_result({"command": args.command, "ok": False, "summary": f"Failed: {message}"})
+        _emit_result(
+            {"command": args.command, "ok": False, "summary": f"Failed: {message}"},
+            human_on_tty=args.command == "guide",
+        )
         return EXIT_CRASH
 
 

@@ -74,7 +74,11 @@ def check(
             )
             response.raise_for_status()
         except requests.RequestException as exc:
-            raise PwnedCheckError(f"Pwned Passwords lookup failed ({type(exc).__name__})") from None
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            cause = f"HTTP {status}" if status else type(exc).__name__
+            # Keep the cause chained for debugging. It holds only the range URL, whose 5-character prefix is
+            # what this request sent anyway; the CLI prints the message, never the chain.
+            raise PwnedCheckError(f"Pwned Passwords lookup failed ({cause})") from exc
         hits = _parse(response.text)
         return {prefix + suffix for suffix in by_prefix[prefix] if suffix in hits}
 
